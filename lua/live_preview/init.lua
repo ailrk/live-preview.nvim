@@ -55,6 +55,8 @@ M._refresh_bufnr = nil
 M._workspace_dir = nil
 M._token = nil          -- live-server auth token (one per server lifetime)
 M._follow_augroup = nil
+M._change_range = {}    -- {bufnr: {first, last, linecount_changed}}
+M._buf_attached = {}    -- {bufnr: true} tracks nvim_buf_attach
 
 ---@type {line:integer, col:integer, mode:string, text:string}|nil
 M._last_cursor = nil
@@ -282,6 +284,40 @@ local function write_content(dir, text, bufnr)
 end
 
 ---------------------------------------------------------------------------
+-- Change range tracking (for partial renders in the browser)
+---------------------------------------------------------------------------
+
+local function track_changes(bufnr)
+    if M._buf_attached[bufnr] then return end
+    local ok, result = pcall(function()
+        return vim.api.nvim_buf_attach(bufnr, false, {
+            on_lines = function(_, _, _, firstline, lastline, new_lastline)
+                local line_delta = (new_lastline - firstline) - (lastline - firstline)
+                local c = M._change_range[bufnr]
+                if not c then
+                    M._change_range[bufnr] = {
+                        first = firstline,
+                        last = new_lastline,
+                        linecount_changed = (line_delta ~= 0),
+                    }
+                else
+                    c.first = math.min(c.first, firstline)
+                    c.last = math.max(c.last, new_lastline)
+                    if line_delta ~= 0 then c.linecount_changed = true end
+                end
+            end,
+            on_detach = function()
+                M._buf_attached[bufnr] = false
+                M._change_range[bufnr] = nil
+            end,
+        })
+    end)
+    if ok and result then
+        M._buf_attached[bufnr] = true
+    end
+end
+
+---------------------------------------------------------------------------
 -- Refresh logic
 ---------------------------------------------------------------------------
 
@@ -294,6 +330,10 @@ local function maybe_refresh(bufnr)
 	if not text then
 		return false
 	end
+
+	-- Grab and clear the tracked change range for this reload batch.
+	local change_range = M._change_range[bufnr]
+	M._change_range[bufnr] = nil
 
 	if M._last_text_by_buf[bufnr] == text then
 		-- The edit didn't change what the preview shows. Tell the browser, so a
@@ -311,7 +351,7 @@ local function maybe_refresh(bufnr)
 	M._written_tick[bufnr] = tick
 
 	if M._server_instance then
-		pcall(ls_server.reload, M._server_instance, content_name, tick)
+		pcall(ls_server.reload, M._server_instance, content_name, tick, change_range)
 	end
 
 	return true
@@ -504,6 +544,8 @@ local function set_autocmds_for_buffer(bufnr)
 		end,
 		desc = "Live Preview cursor shape sync",
 	})
+
+	track_changes(bufnr)
 end
 
 local function set_follow_autocmd()
@@ -758,6 +800,8 @@ function M.stop()
 	M._workspace_dir = nil
 	M._last_cursor = nil
 	M._token = nil
+    M._change_range = {}
+    M._buf_attached = {}
 end
 
 return M

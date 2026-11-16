@@ -486,15 +486,22 @@ function S.update_target(inst, new_roots)
 end
 
 -- Live-reload controls
----@type fun(inst: ServerInstance, reason_path: string, tick: integer)
-function S.reload(inst, reason_path, tick)
-    local rp = tostring(reason_path or "")
-    ws.broadcast(inst, {
+---@type fun(inst: ServerInstance, reason_path: string, tick: integer, change_range: table?)
+function S.reload(inst, reason_path, tick, change_range)
+    local msg = {
         type = "reload",
         ts = (":%d"):format(os.time()),
-        path = rp,
+        path = tostring(reason_path or ""),
         tick = tick,
-    })
+    }
+    if change_range then
+        msg.changedFirst = change_range.first
+        msg.changedLast  = change_range.last
+        if change_range.linecount_changed then
+            msg.lineCountChanged = true
+        end
+    end
+    ws.broadcast(inst, msg)
 end
 
 function S.connected_client_count(inst) return #inst.clients end

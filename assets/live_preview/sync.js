@@ -26,6 +26,8 @@ let lastScrollData = null;
 let lastContent = null;
 let wsConnected = false;
 let sock = null;
+let cachedSourceBlocks = null; // invalidated after each content update
+let cachedFullEnv = null;      // env from last full md.parse(), for reference links in partial renders
 
 // Cursor/content ordering. In insert mode nvim's cursor message arrives before
 // the content it belongs to (the content is pushed right after). Drawing the
@@ -72,7 +74,7 @@ export function connectWS() {
             const data = JSON.parse(event.data);
             switch (data.type) {
                 case "reload":
-                    await sync(false, data.tick ?? null);
+                    await sync(false, data.tick ?? null, data.changedFirst ?? null, data.changedLast ?? null, !!data.lineCountChanged);
                     break;
                 case "tick":
                     // nvim saw an edit that left the rendered content unchanged
@@ -127,7 +129,7 @@ async function fetchContent() {
     }
 }
 
-async function syncImpl(initial = false, tick = null) {
+async function syncImpl(initial = false, tick = null, changedFirst = null, changedLast = null, lineCountChanged = false) {
     // markdown-it isn't set up yet. A reload that arrives this early is safe
     // to drop: the initial sync fetches the latest content anyway.
     if (!md) return;
@@ -141,8 +143,19 @@ async function syncImpl(initial = false, tick = null) {
     lastContent = text;
     g.srcLines = text.split('\n');
 
+    // For large documents, attempt a cheap slice render when only a small
+    // in-place region changed (no line count change, range known).
+    if (!initial && !lineCountChanged && changedFirst != null && changedLast != null
+        && g.srcLines.length > 10000) {
+        const done = await tryPartialRender(tick, changedFirst, changedLast);
+        if (done) return;
+    }
+
     try {
-        const html = md.render(text);
+        const env = {};
+        const tokens = md.parse(text, env);
+        cachedFullEnv = env;
+        const html = md.renderer.render(tokens, md.options, env);
         updateFrontMatterPanel();
 
         showContent();
@@ -185,6 +198,7 @@ async function syncImpl(initial = false, tick = null) {
             rewriteRelativeImages(g.contentEl);
         }
 
+        cachedSourceBlocks = null;
         applyBottomPadding();
         attachCopyButtons();
 
@@ -208,6 +222,112 @@ async function syncImpl(initial = false, tick = null) {
     }
 }
 
+// Offset token source maps so a slice render (starting at renderFirst > 0)
+// produces correct data-source-line attributes.
+function fixTokenMaps(tokens, offset) {
+    for (const t of tokens) {
+        if (t.map) t.map = [t.map[0] + offset, t.map[1] + offset];
+        if (t.children) fixTokenMaps(t.children, offset);
+    }
+}
+
+// Return the direct child of g.contentEl that contains el, or null.
+function topLevelContainer(el) {
+    let cur = el;
+    while (cur.parentElement && cur.parentElement !== g.contentEl) cur = cur.parentElement;
+    return cur.parentElement === g.contentEl ? cur : null;
+}
+
+// Re-render only the DOM blocks that overlap with [changedFirst, changedLast].
+// Returns true if the partial render succeeded; false means the caller should
+// fall through to a full render.
+async function tryPartialRender(tick, changedFirst, changedLast) {
+    if (!cachedSourceBlocks) {
+        cachedSourceBlocks = Array.from(g.contentEl.querySelectorAll('[data-source-line]'));
+    }
+    if (!cachedSourceBlocks.length) return false;
+
+    // Bail if changed lines contain reference/footnote definitions – those
+    // affect rendering of blocks outside the slice.
+    const changedSlice = g.srcLines.slice(changedFirst, changedLast + 1);
+    if (changedSlice.some(l => /^\s*\[/.test(l) && /\]:/.test(l))) return false;
+
+    // Collect existing DOM blocks that overlap [changedFirst, changedLast].
+    const overlapping = cachedSourceBlocks.filter(el => {
+        const s = +el.dataset.sourceLine, e = +el.dataset.sourceEnd;
+        return s <= changedLast && e > changedFirst;
+    });
+    if (!overlapping.length) return false;
+
+    // Keep only outermost blocks (no ancestor also in overlapping).
+    const overlappingSet = new Set(overlapping);
+    const outermost = overlapping.filter(el => {
+        let p = el.parentElement;
+        while (p && p !== g.contentEl) {
+            if (overlappingSet.has(p)) return false;
+            p = p.parentElement;
+        }
+        return true;
+    });
+
+    // Resolve each outermost block to its direct-child-of-contentEl container
+    // (e.g. a <pre> lives inside a <div class="code-wrap">).
+    const containers = [...new Set(outermost.map(topLevelContainer))];
+    if (containers.some(c => !c)) return false;
+    containers.sort((a, b) =>
+        a === b ? 0 : (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
+
+    const renderFirst = +outermost[0].dataset.sourceLine;
+    const renderLast  = +outermost[outermost.length - 1].dataset.sourceEnd;
+
+    // Don't bother when the slice is more than 20 % of the document.
+    if (renderLast - renderFirst > g.srcLines.length * 0.2) return false;
+
+    try {
+        const sliceText = g.srcLines.slice(renderFirst, renderLast).join('\n');
+        const env = cachedFullEnv ? { ...cachedFullEnv } : {};
+        const tokens = md.parse(sliceText, env);
+        if (renderFirst > 0) fixTokenMaps(tokens, renderFirst);
+        const html = md.renderer.render(tokens, md.options, env);
+
+        const wrapper = document.createElement('div');
+        wrapper.innerHTML = html;
+        // Give mermaid blocks a source-line-based ID so they don't collide
+        // with IDs from full renders (which use token index).
+        wrapper.querySelectorAll('.mermaid-block[id]').forEach(el => {
+            if (el.dataset.sourceLine) {
+                const newId = 'mmd-' + el.dataset.sourceLine;
+                const btn = el.querySelector('[data-expand]');
+                if (btn) btn.dataset.expand = newId;
+                el.id = newId;
+            }
+        });
+        rewriteRelativeImages(wrapper);
+
+        // Replace the top-level containers in the DOM.
+        const first = containers[0], last = containers[containers.length - 1];
+        const after = last.nextSibling;
+        let node = first;
+        while (node && node !== after) { const nx = node.nextSibling; g.contentEl.removeChild(node); node = nx; }
+        for (const newEl of wrapper.children) g.contentEl.insertBefore(newEl, after);
+
+        cachedSourceBlocks = null;
+        applyBottomPadding();
+        attachCopyButtons();
+        settleCursor(tick, false);
+
+        const newMmd = g.contentEl.querySelectorAll('.mermaid-block[data-mermaid-source]:not(.mermaid-rendered)');
+        for (const block of newMmd) await renderMermaidBlock(block);
+
+        setStatus('Updated ' + nowTime());
+        return true;
+    } catch (e) {
+        console.warn('[live-preview] partial render failed, falling back:', e);
+        cachedSourceBlocks = null;
+        return false;
+    }
+}
+
 // Serialize renders: a "reload" can arrive while the previous render is still
 // awaiting mermaid, and two overlapping renders would fight over the DOM.
 let syncChain = Promise.resolve();
@@ -218,8 +338,8 @@ function enqueue(fn) {
     return syncChain;
 }
 
-export function sync(initial = false, tick = null) {
-    return enqueue(() => syncImpl(initial, tick));
+export function sync(initial = false, tick = null, changedFirst = null, changedLast = null, lineCountChanged = false) {
+    return enqueue(() => syncImpl(initial, tick, changedFirst, changedLast, lineCountChanged));
 }
 
 /************************************************************
@@ -606,12 +726,21 @@ function rowTarget(tr, s, col) {
 
 // (line, utf16 col) -> client-space rect, or null
 function locateCursor(line, col, wantWidth) {
-    const els = g.contentEl.querySelectorAll('[data-source-line]');
+    if (!cachedSourceBlocks) {
+        cachedSourceBlocks = Array.from(g.contentEl.querySelectorAll('[data-source-line]'));
+    }
+    const els = cachedSourceBlocks;
+    // Binary search: find first index where sourceLine > line.
+    let lo = 0, hi = els.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (+els[mid].dataset.sourceLine > line) hi = mid; else lo = mid + 1;
+    }
+    // Scan backward for the innermost block whose sourceEnd > line
+    // (all elements before lo have sourceLine <= line by invariant).
     let hit = null, hitIdx = -1;
-    for (let k = 0; k < els.length; k++) {
-        const s = +els[k].dataset.sourceLine, e = +els[k].dataset.sourceEnd;
-        if (s <= line && line < e) { hit = els[k]; hitIdx = k; }
-        else if (s > line) break;
+    for (let k = lo - 1; k >= 0; k--) {
+        if (+els[k].dataset.sourceEnd > line) { hit = els[k]; hitIdx = k; break; }
     }
     if (!hit) return null;
     // A blank line points at nothing. Blocks can still span one (loose list
