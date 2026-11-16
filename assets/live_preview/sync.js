@@ -239,8 +239,10 @@ function topLevelContainer(el) {
 }
 
 // Re-render only the DOM blocks that overlap with [changedFirst, changedLast].
-// Returns true if the partial render succeeded; false means the caller should
-// fall through to a full render.
+// Falls back (returns false) for: reference definitions, raw HTML blocks in the
+// slice, multiple outermost blocks, or >20% of the document. Blocks nested inside
+// a raw-HTML container are swapped in-place within their parent rather than at
+// the contentEl level, since the container must not be touched.
 async function tryPartialRender(tick, changedFirst, changedLast) {
     if (!cachedSourceBlocks) {
         cachedSourceBlocks = Array.from(g.contentEl.querySelectorAll('[data-source-line]'));
@@ -259,6 +261,8 @@ async function tryPartialRender(tick, changedFirst, changedLast) {
     });
     if (!overlapping.length) return false;
 
+    if (overlapping.some(el => el.dataset.kind === 'html')) return false;
+
     // Keep only outermost blocks (no ancestor also in overlapping).
     const overlappingSet = new Set(overlapping);
     const outermost = overlapping.filter(el => {
@@ -270,6 +274,8 @@ async function tryPartialRender(tick, changedFirst, changedLast) {
         return true;
     });
 
+    if (outermost.length > 1) return false;
+
     // Resolve each outermost block to its direct-child-of-contentEl container
     // (e.g. a <pre> lives inside a <div class="code-wrap">).
     const containers = [...new Set(outermost.map(topLevelContainer))];
@@ -277,11 +283,18 @@ async function tryPartialRender(tick, changedFirst, changedLast) {
     containers.sort((a, b) =>
         a === b ? 0 : (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
 
+    const isNested = topLevelContainer(outermost[0]) !== outermost[0];
+
     const renderFirst = +outermost[0].dataset.sourceLine;
     const renderLast  = +outermost[outermost.length - 1].dataset.sourceEnd;
 
     // Don't bother when the slice is more than 20 % of the document.
     if (renderLast - renderFirst > g.srcLines.length * 0.2) return false;
+
+    const outermostSet = new Set(outermost);
+    if (cachedSourceBlocks.some(el =>
+        el.dataset.kind === 'html' && !outermostSet.has(el) &&
+        +el.dataset.sourceLine < renderLast && +el.dataset.sourceEnd > renderFirst)) return false;
 
     try {
         const sliceText = g.srcLines.slice(renderFirst, renderLast).join('\n');
@@ -304,12 +317,25 @@ async function tryPartialRender(tick, changedFirst, changedLast) {
         });
         rewriteRelativeImages(wrapper);
 
-        // Replace the top-level containers in the DOM.
-        const first = containers[0], last = containers[containers.length - 1];
-        const after = last.nextSibling;
-        let node = first;
-        while (node && node !== after) { const nx = node.nextSibling; g.contentEl.removeChild(node); node = nx; }
-        for (const newEl of wrapper.children) g.contentEl.insertBefore(newEl, after);
+        // Replace the affected DOM nodes.
+        const newChildren = Array.from(wrapper.children);
+        if (!newChildren.length) return false;
+
+        if (isNested) {
+            const el = outermost[0];
+            for (const newEl of newChildren) el.parentNode.insertBefore(newEl, el);
+            el.parentNode.removeChild(el);
+        } else {
+            // Use cachedSourceBlocks for `after`, not nextSibling: HTML markers
+            // have raw content between them and the next annotated block.
+            const lastOutermostIdx = cachedSourceBlocks.indexOf(outermost[outermost.length - 1]);
+            const nextAnnotated = cachedSourceBlocks[lastOutermostIdx + 1];
+            const after = nextAnnotated ? topLevelContainer(nextAnnotated) : null;
+            const first = containers[0];
+            let node = first;
+            while (node && node !== after) { const nx = node.nextSibling; g.contentEl.removeChild(node); node = nx; }
+            for (const newEl of newChildren) g.contentEl.insertBefore(newEl, after);
+        }
 
         cachedSourceBlocks = null;
         applyBottomPadding();
@@ -1113,7 +1139,9 @@ export function setupScrollSync() {
         const useCaret = !!caret && g.contentEl.contains(caret.node);
         const node = useCaret ? caret.node : e.target;
         const el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
-        const hit = el && el.closest('[data-source-line]');
+        let hit = el && el.closest('[data-source-line]');
+        // Float layout can push a block's visual top below the click Y; discard it.
+        if (hit && hit.getBoundingClientRect().top > e.clientY + 2) hit = null;
 
         let pos;
         if (hit) {
