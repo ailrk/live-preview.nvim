@@ -62,7 +62,7 @@ M.config = {
 	-- Path to a custom CSS file.
 	custom_css = "",
 
-	debounce_ms = 100,
+	debounce_ms = 20,
 
 	-- "dark" | "light"
 	default_theme = "light",
@@ -103,7 +103,7 @@ M._refresh_bufnr = nil
 M._workspace_dir = nil
 M._token = nil          -- live-server auth token (one per server lifetime)
 M._follow_augroup = nil
-M._change_range = {}    -- {bufnr: {first, last, linecount_changed}}
+M._change_range = {}    -- {bufnr: {first, last, line_delta}}
 M._buf_attached = {}    -- {bufnr: true} tracks nvim_buf_attach
 
 ---@type {line:integer, col:integer, mode:string, text:string}|nil
@@ -401,18 +401,18 @@ local function track_changes(bufnr)
     local ok, result = pcall(function()
         return vim.api.nvim_buf_attach(bufnr, false, {
             on_lines = function(_, _, _, firstline, lastline, new_lastline)
-                local line_delta = (new_lastline - firstline) - (lastline - firstline)
+                local delta = (new_lastline - firstline) - (lastline - firstline)
                 local c = M._change_range[bufnr]
                 if not c then
                     M._change_range[bufnr] = {
                         first = firstline,
                         last = new_lastline,
-                        linecount_changed = (line_delta ~= 0),
+                        line_delta = delta,
                     }
                 else
                     c.first = math.min(c.first, firstline)
                     c.last = math.max(c.last, new_lastline)
-                    if line_delta ~= 0 then c.linecount_changed = true end
+                    c.line_delta = c.line_delta + delta
                 end
             end,
             on_detach = function()

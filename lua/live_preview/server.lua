@@ -497,9 +497,7 @@ function S.reload(inst, reason_path, tick, change_range)
     if change_range then
         msg.changedFirst = change_range.first
         msg.changedLast  = change_range.last
-        if change_range.linecount_changed then
-            msg.lineCountChanged = true
-        end
+        msg.lineDelta    = change_range.line_delta or 0
     end
     ws.broadcast(inst, msg)
 end

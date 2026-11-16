@@ -74,7 +74,7 @@ export function connectWS() {
             const data = JSON.parse(event.data);
             switch (data.type) {
                 case "reload":
-                    await sync(false, data.tick ?? null, data.changedFirst ?? null, data.changedLast ?? null, !!data.lineCountChanged);
+                    await sync(false, data.tick ?? null, data.changedFirst ?? null, data.changedLast ?? null, data.lineDelta ?? 0);
                     break;
                 case "tick":
                     // nvim saw an edit that left the rendered content unchanged
@@ -129,7 +129,7 @@ async function fetchContent() {
     }
 }
 
-async function syncImpl(initial = false, tick = null, changedFirst = null, changedLast = null, lineCountChanged = false) {
+async function syncImpl(initial = false, tick = null, changedFirst = null, changedLast = null, lineDelta = 0) {
     // markdown-it isn't set up yet. A reload that arrives this early is safe
     // to drop: the initial sync fetches the latest content anyway.
     if (!md) return;
@@ -145,9 +145,8 @@ async function syncImpl(initial = false, tick = null, changedFirst = null, chang
 
     // For large documents, attempt a cheap slice render when only a small
     // in-place region changed (no line count change, range known).
-    if (!initial && !lineCountChanged && changedFirst != null && changedLast != null
-        && g.srcLines.length > 10000) {
-        const done = await tryPartialRender(tick, changedFirst, changedLast);
+    if (!initial && changedFirst != null && changedLast != null && g.srcLines.length > 10000) {
+        const done = await tryPartialRender(tick, changedFirst, changedLast, lineDelta);
         if (done) return;
     }
 
@@ -243,7 +242,7 @@ function topLevelContainer(el) {
 // slice, multiple outermost blocks, or >20% of the document. Blocks nested inside
 // a raw-HTML container are swapped in-place within their parent rather than at
 // the contentEl level, since the container must not be touched.
-async function tryPartialRender(tick, changedFirst, changedLast) {
+async function tryPartialRender(tick, changedFirst, changedLast, lineDelta = 0) {
     if (!cachedSourceBlocks) {
         cachedSourceBlocks = Array.from(g.contentEl.querySelectorAll('[data-source-line]'));
     }
@@ -286,7 +285,9 @@ async function tryPartialRender(tick, changedFirst, changedLast) {
     const isNested = topLevelContainer(outermost[0]) !== outermost[0];
 
     const renderFirst = +outermost[0].dataset.sourceLine;
-    const renderLast  = +outermost[outermost.length - 1].dataset.sourceEnd;
+    // When lines were inserted/deleted, the block's sourceEnd in the new content
+    // is shifted by lineDelta — extend (or shrink) the render slice accordingly.
+    const renderLast  = +outermost[outermost.length - 1].dataset.sourceEnd + lineDelta;
 
     // Don't bother when the slice is more than 20 % of the document.
     if (renderLast - renderFirst > g.srcLines.length * 0.2) return false;
@@ -337,6 +338,17 @@ async function tryPartialRender(tick, changedFirst, changedLast) {
             for (const newEl of newChildren) g.contentEl.insertBefore(newEl, after);
         }
 
+        // Shift source-line attrs on blocks that follow the replaced region.
+        if (lineDelta !== 0) {
+            const all = Array.from(g.contentEl.querySelectorAll('[data-source-line]'));
+            for (const el of all) {
+                const sl = +el.dataset.sourceLine;
+                if (sl >= renderLast) {
+                    el.dataset.sourceLine = sl + lineDelta;
+                    el.dataset.sourceEnd  = +el.dataset.sourceEnd + lineDelta;
+                }
+            }
+        }
         cachedSourceBlocks = null;
         applyBottomPadding();
         attachCopyButtons();
@@ -364,8 +376,8 @@ function enqueue(fn) {
     return syncChain;
 }
 
-export function sync(initial = false, tick = null, changedFirst = null, changedLast = null, lineCountChanged = false) {
-    return enqueue(() => syncImpl(initial, tick, changedFirst, changedLast, lineCountChanged));
+export function sync(initial = false, tick = null, changedFirst = null, changedLast = null, lineDelta = 0) {
+    return enqueue(() => syncImpl(initial, tick, changedFirst, changedLast, lineDelta));
 }
 
 /************************************************************
@@ -850,8 +862,9 @@ function drawCursor(x, y, h, w, block, scrollTop = null, animate = true, image =
     const wasVisible = el.style.display === 'block';
     const dist = from ? Math.hypot(x - from.x, y - from.y) : Infinity;
     const scrollDist = scrollTop != null ? Math.abs(scrollTop - window.scrollY) : 0;
+    // Snap instantly for small moves (typing); animate only for bigger jumps.
     const animated = animate && CURSOR_ANIM_MS > 0 && !REDUCED_MOTION && wasVisible &&
-        (dist >= 0.5 || scrollDist >= 1) &&
+        (dist >= 40 || scrollDist >= 40) &&
         dist < CURSOR_ANIM_MAX_PX && scrollDist < CURSOR_ANIM_MAX_PX;
 
     el.style.display = 'block';
@@ -914,32 +927,23 @@ function settleCursor(tick, initial = false) {
     let released = false;
     if (pendingCursor && (pendingCursor.tick == null || pendingCursor.tick <= renderedTick)) {
         pendingCursor = null;
-        clearTimeout(pendingTimer);
-        pendingTimer = null;
         released = true;
     }
-    if (lastScrollData && !pendingCursor) {
+    if (lastScrollData) {
         placeCursor(lastScrollData, { scroll: (initial || released) && !scrollSyncPaused });
     }
 }
 
 export function onCursorMessage(data) {
     lastScrollData = data;
-    // fresh === false: nvim has an edit the browser hasn't been sent yet.
+    // fresh === false: content hasn't rendered yet. Place the cursor immediately
+    // against the current DOM (may be one char behind) for responsiveness;
+    // settleCursor re-places it accurately once the render completes.
     if (data.fresh === false && data.tick != null && data.tick > renderedTick) {
-        pendingCursor = data; // the newest cursor wins
-        // Bounded hold. The timer starts with the FIRST held cursor and is not
-        // restarted by later ones: while you type faster than the page renders,
-        // every new cursor is "ahead" of the content, and a timer that restarted
-        // each time would never fire until you stopped typing.
-        if (!pendingTimer) {
-            pendingTimer = setTimeout(() => {
-                pendingTimer = null;
-                const d = pendingCursor;
-                pendingCursor = null;
-                if (d) placeCursor(d, { scroll: !scrollSyncPaused });
-            }, PENDING_CURSOR_MS);
-        }
+        pendingCursor = data;
+        clearTimeout(pendingTimer);
+        pendingTimer = null;
+        placeCursor(data, { scroll: !scrollSyncPaused, animate: false });
         return;
     }
     pendingCursor = null;
