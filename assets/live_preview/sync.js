@@ -289,6 +289,12 @@ async function tryPartialRender(tick, changedFirst, changedLast, lineDelta = 0) 
     // is shifted by lineDelta — extend (or shrink) the render slice accordingly.
     const renderLast  = +outermost[outermost.length - 1].dataset.sourceEnd + lineDelta;
 
+    // Bail when lineDelta causes renderLast to go non-positive or inverted:
+    // e.g. a deletion larger than the block's sourceEnd makes renderLast negative,
+    // and slice(renderFirst, negative) silently wraps to slice(renderFirst, length+renderLast)
+    // = nearly the entire document.
+    if (renderLast <= 0 || renderLast <= renderFirst) return false;
+
     // Don't bother when the slice is more than 20 % of the document.
     if (renderLast - renderFirst > g.srcLines.length * 0.2) return false;
 
