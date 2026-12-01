@@ -282,12 +282,27 @@ async function tryPartialRender(tick, changedFirst, changedLast, lineDelta = 0) 
     containers.sort((a, b) =>
         a === b ? 0 : (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
 
-    const isNested = topLevelContainer(outermost[0]) !== outermost[0];
+    let isNested = topLevelContainer(outermost[0]) !== outermost[0];
 
-    const renderFirst = +outermost[0].dataset.sourceLine;
+    let renderFirst = +outermost[0].dataset.sourceLine;
     // When lines were inserted/deleted, the block's sourceEnd in the new content
     // is shifted by lineDelta — extend (or shrink) the render slice accordingly.
-    const renderLast  = +outermost[outermost.length - 1].dataset.sourceEnd + lineDelta;
+    let renderLast  = +outermost[outermost.length - 1].dataset.sourceEnd + lineDelta;
+
+    // For markdown-generated containers (ul, ol, table) the annotated unit is a
+    // child element (<li>, <tr>). Rendering just one child line produces a whole
+    // new container (<ul>…</ul>) that the isNested branch would insert *inside*
+    // the existing container, adding an extra level of nesting on every keystroke.
+    // Widen the render range to cover the full parent container instead and treat
+    // it as non-nested so the whole container is replaced in one shot.
+    if (isNested && /^(UL|OL|TABLE|THEAD|TBODY|TFOOT)$/.test(containers[0].tagName)) {
+        const descBlocks = cachedSourceBlocks.filter(el => containers[0].contains(el));
+        if (descBlocks.length) {
+            renderFirst = Math.min(...descBlocks.map(el => +el.dataset.sourceLine));
+            renderLast  = Math.max(...descBlocks.map(el => +el.dataset.sourceEnd)) + lineDelta;
+            isNested = false;
+        }
+    }
 
     // Bail when lineDelta causes renderLast to go non-positive or inverted:
     // e.g. a deletion larger than the block's sourceEnd makes renderLast negative,
