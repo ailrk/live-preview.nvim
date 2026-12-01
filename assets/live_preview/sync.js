@@ -147,7 +147,12 @@ async function syncImpl(initial = false, tick = null, changedFirst = null, chang
     // in-place region changed (no line count change, range known).
     if (!initial && changedFirst != null && changedLast != null && g.srcLines.length > 10000) {
         const done = await tryPartialRender(tick, changedFirst, changedLast, lineDelta);
-        if (done) return;
+        if (done === true) return;           // partial render succeeded
+        if (done === null) {                 // unclosed fence: hold current DOM, just move cursor
+            settleCursor(tick);
+            return;
+        }
+        // done === false: fall through to full render
     }
 
     try {
@@ -317,6 +322,25 @@ async function tryPartialRender(tick, changedFirst, changedLast, lineDelta = 0) 
     if (cachedSourceBlocks.some(el =>
         el.dataset.kind === 'html' && !outermostSet.has(el) &&
         +el.dataset.sourceLine < renderLast && +el.dataset.sourceEnd > renderFirst)) return false;
+
+    // Bail if the render slice has an unclosed code fence. md.parse would
+    // swallow everything after the opening fence as code content, corrupting the
+    // DOM. A closing fence must use the same character, same-or-longer run, and
+    // carry no info string (a line like "```lang" inside a fence is content).
+    {
+        let fenceChar = null, fenceLen = 0;
+        for (const line of g.srcLines.slice(renderFirst, renderLast)) {
+            const m = line.match(/^[ \t]{0,3}(`{3,}|~{3,})/);
+            if (!m) continue;
+            const ch = m[1][0], len = m[1].length;
+            if (!fenceChar) {
+                fenceChar = ch; fenceLen = len;
+            } else if (ch === fenceChar && len >= fenceLen && line.slice(m[0].length).trim() === '') {
+                fenceChar = null; fenceLen = 0;
+            }
+        }
+        if (fenceChar !== null) return null;
+    }
 
     try {
         const sliceText = g.srcLines.slice(renderFirst, renderLast).join('\n');
