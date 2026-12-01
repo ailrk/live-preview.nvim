@@ -5,7 +5,7 @@
 Markdown preview in the browser, update as you type, follows your cursor.
 
 - Live reload
-- Bidirecitonal cursor sync
+- Bidirectional cursor sync
 - Follows the markdown buffer you switch to
 - Mermaid diagrams
 - KaTeX
@@ -13,6 +13,7 @@ Markdown preview in the browser, update as you type, follows your cursor.
 - YAML frontmatter panel
 - Stand alone plugin, no extra dependencies
 - One server per Neovim instance on a free port
+- Handles large files smoothly — 40,000 lines with no hiccup (entire *The Brothers Karamazov*)
 
 ![demo1](https://github.com/user-attachments/assets/2523fa84-f8d5-4fdd-bdbd-000c7d268c9a)
 
