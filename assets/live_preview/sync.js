@@ -143,9 +143,10 @@ async function syncImpl(initial = false, tick = null, changedFirst = null, chang
     lastContent = text;
     g.srcLines = text.split('\n');
 
-    // For large documents, attempt a cheap slice render when only a small
-    // in-place region changed (no line count change, range known).
-    if (!initial && changedFirst != null && changedLast != null && g.srcLines.length > 10000) {
+    // Attempt a cheap slice render when only a small region changed and the
+    // change range is known. The 20% guard inside tryPartialRender falls back
+    // to full render if the slice is too large to be worth it.
+    if (!initial && changedFirst != null && changedLast != null && g.srcLines.length > 2000) {
         const done = await tryPartialRender(tick, changedFirst, changedLast, lineDelta);
         if (done === true) return;           // partial render succeeded
         if (done === null) {                 // unclosed fence: hold current DOM, just move cursor
@@ -258,11 +259,26 @@ async function tryPartialRender(tick, changedFirst, changedLast, lineDelta = 0) 
     const changedSlice = g.srcLines.slice(changedFirst, changedLast + 1);
     if (changedSlice.some(l => /^\s*\[/.test(l) && /\]:/.test(l))) return false;
 
-    // Collect existing DOM blocks that overlap [changedFirst, changedLast].
-    const overlapping = cachedSourceBlocks.filter(el => {
-        const s = +el.dataset.sourceLine, e = +el.dataset.sourceEnd;
-        return s <= changedLast && e > changedFirst;
-    });
+    // Binary-search for the upper bound: first index where sourceLine > changedLast.
+    // All elements [0, ub) have sourceLine <= changedLast and are candidates for overlap.
+    // This bound is reused for the gap case and the HTML-block check below.
+    let ub = cachedSourceBlocks.length;
+    { let lo = 0; while (lo < ub) { const mid = (lo + ub) >> 1; if (+cachedSourceBlocks[mid].dataset.sourceLine <= changedLast) lo = mid + 1; else ub = mid; } }
+
+    // Collect overlapping blocks and their indices (index needed later for descBlocks).
+    const overlapping = [], overlappingIdxs = [];
+    for (let i = 0; i < ub; i++) {
+        const el = cachedSourceBlocks[i];
+        if (+el.dataset.sourceEnd > changedFirst) { overlapping.push(el); overlappingIdxs.push(i); }
+    }
+
+    // Gap case: changed range falls between blocks. ub is already the first index
+    // after the gap — no second binary search needed.
+    if (!overlapping.length && ub < cachedSourceBlocks.length) {
+        overlapping.push(cachedSourceBlocks[ub]);
+        overlappingIdxs.push(ub);
+    }
+
     if (!overlapping.length) return false;
 
     if (overlapping.some(el => el.dataset.kind === 'html')) return false;
@@ -301,12 +317,20 @@ async function tryPartialRender(tick, changedFirst, changedLast, lineDelta = 0) 
     // Widen the render range to cover the full parent container instead and treat
     // it as non-nested so the whole container is replaced in one shot.
     if (isNested && /^(UL|OL|TABLE|THEAD|TBODY|TFOOT)$/.test(containers[0].tagName)) {
-        const descBlocks = cachedSourceBlocks.filter(el => containers[0].contains(el));
-        if (descBlocks.length) {
-            renderFirst = Math.min(...descBlocks.map(el => +el.dataset.sourceLine));
-            renderLast  = Math.max(...descBlocks.map(el => +el.dataset.sourceEnd)) + lineDelta;
-            isNested = false;
+        // Scan outward from outermost[0]'s known index instead of filtering all blocks.
+        const ownIdx = overlappingIdxs[0];
+        let dFirst = +outermost[0].dataset.sourceLine, dLast = +outermost[0].dataset.sourceEnd;
+        for (let i = ownIdx - 1; i >= 0 && containers[0].contains(cachedSourceBlocks[i]); i--) {
+            dFirst = Math.min(dFirst, +cachedSourceBlocks[i].dataset.sourceLine);
+            dLast  = Math.max(dLast,  +cachedSourceBlocks[i].dataset.sourceEnd);
         }
+        for (let i = ownIdx + 1; i < cachedSourceBlocks.length && containers[0].contains(cachedSourceBlocks[i]); i++) {
+            dFirst = Math.min(dFirst, +cachedSourceBlocks[i].dataset.sourceLine);
+            dLast  = Math.max(dLast,  +cachedSourceBlocks[i].dataset.sourceEnd);
+        }
+        renderFirst = dFirst;
+        renderLast  = dLast + lineDelta;
+        isNested = false;
     }
 
     // If new lines were inserted before the first overlapping block (changedFirst falls
@@ -317,19 +341,28 @@ async function tryPartialRender(tick, changedFirst, changedLast, lineDelta = 0) 
     // also be in overlapping and we would have already bailed.
     if (changedFirst < renderFirst) renderFirst = changedFirst;
 
-    // Bail when lineDelta causes renderLast to go non-positive or inverted:
-    // e.g. a deletion larger than the block's sourceEnd makes renderLast negative,
-    // and slice(renderFirst, negative) silently wraps to slice(renderFirst, length+renderLast)
-    // = nearly the entire document.
-    if (renderLast <= 0 || renderLast <= renderFirst) return false;
+    // Bail only when renderLast is strictly negative: slice(n, negative) silently
+    // wraps to slice(n, length+renderLast) = nearly the full document, corrupting
+    // the DOM. renderLast === 0 or renderLast <= renderFirst (empty / inverted slice)
+    // is a valid "delete this block" case — the render produces no children and
+    // the removal loop removes the stale DOM node.
+    if (renderLast < 0) return false;
 
     // Don't bother when the slice is more than 20 % of the document.
     if (renderLast - renderFirst > g.srcLines.length * 0.2) return false;
 
+    // Binary-search for upper bound at renderLast (may be > changedLast so extend ub).
+    let renderUb = ub;
+    if (renderLast > changedLast) {
+        let lo = ub, hi = cachedSourceBlocks.length;
+        while (lo < hi) { const mid = (lo + hi) >> 1; if (+cachedSourceBlocks[mid].dataset.sourceLine < renderLast) lo = mid + 1; else hi = mid; }
+        renderUb = lo;
+    }
     const outermostSet = new Set(outermost);
-    if (cachedSourceBlocks.some(el =>
-        el.dataset.kind === 'html' && !outermostSet.has(el) &&
-        +el.dataset.sourceLine < renderLast && +el.dataset.sourceEnd > renderFirst)) return false;
+    for (let i = 0; i < renderUb; i++) {
+        const el = cachedSourceBlocks[i];
+        if (el.dataset.kind === 'html' && !outermostSet.has(el) && +el.dataset.sourceEnd > renderFirst) return false;
+    }
 
     // Bail if the render slice has an unclosed code fence. md.parse would
     // swallow everything after the opening fence as code content, corrupting the
@@ -391,7 +424,9 @@ async function tryPartialRender(tick, changedFirst, changedLast, lineDelta = 0) 
 
         // Replace the affected DOM nodes.
         const newChildren = Array.from(wrapper.children);
-        if (!newChildren.length) return false;
+        // Allow empty newChildren when renderLast <= renderFirst: that means the
+        // entire block was deleted (empty slice), so we just remove the DOM node.
+        if (!newChildren.length && renderLast > renderFirst) return false;
 
         if (isNested) {
             const el = outermost[0];
@@ -403,7 +438,7 @@ async function tryPartialRender(tick, changedFirst, changedLast, lineDelta = 0) 
             // Skip descendants of the last container: if nextAnnotated is a child
             // of containers[-1], topLevelContainer(nextAnnotated) === first, making
             // the removal loop a no-op and duplicating the block.
-            const lastOutermostIdx = cachedSourceBlocks.indexOf(outermost[outermost.length - 1]);
+            const lastOutermostIdx = overlappingIdxs[overlappingIdxs.length - 1];
             const lastContainer = containers[containers.length - 1];
             let nextAnnotated = null;
             for (let i = lastOutermostIdx + 1; i < cachedSourceBlocks.length; i++) {
@@ -420,14 +455,20 @@ async function tryPartialRender(tick, changedFirst, changedLast, lineDelta = 0) 
         }
 
         // Shift source-line attrs on blocks that follow the replaced region.
+        // cachedSourceBlocks is sorted by source-line; binary search to the first
+        // element at or after renderLast so we skip the entire prefix in O(log n).
+        // Newly inserted elements are not in cachedSourceBlocks so they're untouched.
         if (lineDelta !== 0) {
-            const all = Array.from(g.contentEl.querySelectorAll('[data-source-line]'));
-            for (const el of all) {
-                const sl = +el.dataset.sourceLine;
-                if (sl >= renderLast) {
-                    el.dataset.sourceLine = sl + lineDelta;
-                    el.dataset.sourceEnd  = +el.dataset.sourceEnd + lineDelta;
-                }
+            let lo = 0, hi = cachedSourceBlocks.length;
+            while (lo < hi) {
+                const mid = (lo + hi) >> 1;
+                if (+cachedSourceBlocks[mid].dataset.sourceLine < renderLast) lo = mid + 1;
+                else hi = mid;
+            }
+            for (let i = lo; i < cachedSourceBlocks.length; i++) {
+                const el = cachedSourceBlocks[i];
+                el.dataset.sourceLine = +el.dataset.sourceLine + lineDelta;
+                el.dataset.sourceEnd  = +el.dataset.sourceEnd  + lineDelta;
             }
         }
         cachedSourceBlocks = null;
