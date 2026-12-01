@@ -309,6 +309,14 @@ async function tryPartialRender(tick, changedFirst, changedLast, lineDelta = 0) 
         }
     }
 
+    // If new lines were inserted before the first overlapping block (changedFirst falls
+    // in a gap between blocks), the slice would start AFTER those new lines and miss
+    // them. Extend renderFirst back to changedFirst so the new content is included.
+    // Safe because the bail-out above (outermost.length > 1) guarantees there are no
+    // annotated DOM nodes in [changedFirst, renderFirst) — if there were, they would
+    // also be in overlapping and we would have already bailed.
+    if (changedFirst < renderFirst) renderFirst = changedFirst;
+
     // Bail when lineDelta causes renderLast to go non-positive or inverted:
     // e.g. a deletion larger than the block's sourceEnd makes renderLast negative,
     // and slice(renderFirst, negative) silently wraps to slice(renderFirst, length+renderLast)
