@@ -36,7 +36,7 @@ local CDN = {
 	["texmath.css"] = "https://cdn.jsdelivr.net/npm/markdown-it-texmath@1.0.0/css/texmath.css",
 	["markdown-it.min.js"] = "https://cdn.jsdelivr.net/npm/markdown-it@14/dist/markdown-it.min.js",
 	["morphdom-umd.min.js"] = "https://cdn.jsdelivr.net/npm/morphdom@2/dist/morphdom-umd.min.js",
-	["highlight.min.js"] = "https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11/build/highlight.all.min.js",
+	["highlight.min.js"] = "https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11/build/highlight.min.js",
 	["markdown-it-emoji.min.js"] = "https://cdn.jsdelivr.net/npm/markdown-it-emoji@3.0.0/dist/markdown-it-emoji.min.js",
 	["markdown-it-footnote.min.js"] = "https://cdn.jsdelivr.net/npm/markdown-it-footnote@4.0.0/dist/markdown-it-footnote.min.js",
 	["markdown-it-task-lists.min.js"] = "https://cdn.jsdelivr.net/npm/markdown-it-task-lists@2.1.1/dist/markdown-it-task-lists.min.js",
@@ -81,6 +81,11 @@ M.config = {
 
 	-- Fraction (0-1): 0.5 = middle of viewport, 1.0 = bottom edge
 	bottom_padding = 0.5,
+
+	-- Extra highlight.js language packs to load (language names as strings).
+	-- highlight.js ships only common languages; add niche ones here, e.g.:
+	--   extra_languages = { "haskell", "elm", "ocaml" }
+	extra_languages = {},
 }
 
 function M.setup(opts)
@@ -229,6 +234,16 @@ local function write_index(dir)
 			function()
 				local m = M.config.yaml_mode
 				return (m == "hide" or m == "raw") and m or "panel"
+			end,
+		},
+		{
+			"__EXTRA_HLJS_LANGS__",
+			function()
+				local tags = {}
+				for _, lang in ipairs(M.config.extra_languages) do
+					table.insert(tags, ('    <script src="/__live/cdn/hljs-lang/%s.min.js"></script>'):format(lang))
+				end
+				return table.concat(tags, "\n")
 			end,
 		},
 	})
@@ -702,6 +717,9 @@ local function cdn_map(name, ...)
 	elseif nargs == 1 then
 		if name == "iconify-json" then
 			return ("https://unpkg.com/@iconify-json/%s@1/icons.json"):format((...))
+		end
+		if name == "hljs-lang" then
+			return ("https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11/build/languages/%s"):format((...))
 		end
 		return nil
 	end
