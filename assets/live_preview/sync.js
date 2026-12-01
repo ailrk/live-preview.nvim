@@ -335,8 +335,18 @@ async function tryPartialRender(tick, changedFirst, changedLast, lineDelta = 0) 
         } else {
             // Use cachedSourceBlocks for `after`, not nextSibling: HTML markers
             // have raw content between them and the next annotated block.
+            // Skip descendants of the last container: if nextAnnotated is a child
+            // of containers[-1], topLevelContainer(nextAnnotated) === first, making
+            // the removal loop a no-op and duplicating the block.
             const lastOutermostIdx = cachedSourceBlocks.indexOf(outermost[outermost.length - 1]);
-            const nextAnnotated = cachedSourceBlocks[lastOutermostIdx + 1];
+            const lastContainer = containers[containers.length - 1];
+            let nextAnnotated = null;
+            for (let i = lastOutermostIdx + 1; i < cachedSourceBlocks.length; i++) {
+                if (!lastContainer.contains(cachedSourceBlocks[i])) {
+                    nextAnnotated = cachedSourceBlocks[i];
+                    break;
+                }
+            }
             const after = nextAnnotated ? topLevelContainer(nextAnnotated) : null;
             const first = containers[0];
             let node = first;
