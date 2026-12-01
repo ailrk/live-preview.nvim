@@ -339,7 +339,25 @@ async function tryPartialRender(tick, changedFirst, changedLast, lineDelta = 0) 
                 fenceChar = null; fenceLen = 0;
             }
         }
-        if (fenceChar !== null) return null;
+        if (fenceChar !== null) {
+            // Slice has an unclosed fence. This can happen when lineDelta drift
+            // shrinks sourceEnd by one or a few lines, cutting the closing fence
+            // out of the slice. Scan just past renderLast to recover it.
+            let recoveredLast = renderLast;
+            for (let i = renderLast; i < Math.min(renderLast + 5, g.srcLines.length); i++) {
+                const line = g.srcLines[i];
+                const m = line.match(/^[ \t]{0,3}(`{3,}|~{3,})/);
+                if (m && m[1][0] === fenceChar && m[1].length >= fenceLen &&
+                        line.slice(m[0].length).trim() === '') {
+                    recoveredLast = i + 1;
+                    fenceChar = null;
+                    break;
+                }
+            }
+            if (fenceChar !== null) return null; // genuinely unclosed: defer
+            if (recoveredLast - renderFirst > g.srcLines.length * 0.2) return false;
+            renderLast = recoveredLast;
+        }
     }
 
     try {
