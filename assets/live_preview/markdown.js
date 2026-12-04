@@ -116,10 +116,17 @@ export function setupMarkdown() {
 
     md.renderer.rules.paragraph_open = injectLineNumbers;
     md.renderer.rules.heading_open = injectLineNumbers;
+    md.renderer.rules.bullet_list_open = injectLineNumbers;
+    md.renderer.rules.ordered_list_open = injectLineNumbers;
     md.renderer.rules.list_item_open = injectLineNumbers;
     md.renderer.rules.table_open = injectLineNumbers;
     md.renderer.rules.tr_open = injectLineNumbers;
     md.renderer.rules.blockquote_open = injectLineNumbers;
+    md.renderer.rules.hr = (tokens, idx, options, env, self) => {
+        const t = tokens[idx];
+        if (!t.map) return self.renderToken(tokens, idx, options);
+        return `<hr class="source-line" data-source-line="${t.map[0]}" data-source-end="${t.map[1]}">\n`;
+    };
 
     // Raw HTML blocks carry no source range. Emit an empty marker before them
     // instead of wrapping them: raw HTML may be unbalanced (an opening <div>

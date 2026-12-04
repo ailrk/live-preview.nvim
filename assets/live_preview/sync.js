@@ -449,8 +449,13 @@ async function tryPartialRender(tick, changedFirst, changedLast, lineDelta = 0) 
             }
             const after = nextAnnotated ? topLevelContainer(nextAnnotated) : null;
             const first = containers[0];
+
             let node = first;
-            while (node && node !== after) { const nx = node.nextSibling; g.contentEl.removeChild(node); node = nx; }
+            while (node && node !== after) {
+                const nx = node.nextSibling;
+                g.contentEl.removeChild(node);
+                node = nx;
+            }
             for (const newEl of newChildren) g.contentEl.insertBefore(newEl, after);
         }
 
