@@ -984,15 +984,24 @@ function drawCursor(x, y, h, w, block, scrollTop = null, animate = true, image =
 
 function placeCursor(data, { scroll = true, animate = true } = {}) {
     const line = data.line;
-    if (data.text != null) g.srcLines[line] = data.text;   // fresher than last rendered content
-    const col = byteColToUtf16(g.srcLines[line] ?? '', data.col || 0);
     const block = !!data.mode && !/^[iRc]/.test(data.mode);
 
+    // The cursor's line text can be fresher than the rendered content: use it
+    // while locating the cursor, then restore. g.srcLines is the base the
+    // next line diff applies to and must only change with content updates;
+    // patching it for good overwrote a real line (e.g. a closing fence) when
+    // the cursor message arrived ahead of its edit.
+    const patch = data.text != null && line >= 0 && line < g.srcLines.length;
+    const saved = patch ? g.srcLines[line] : null;
+    if (patch) g.srcLines[line] = data.text;
     let pos = null;
     try {
+        const col = byteColToUtf16(g.srcLines[line] ?? '', data.col || 0);
         pos = locateCursor(line, col, block);
     } catch (e) {
         console.warn('[live-preview] locateCursor failed:', e);
+    } finally {
+        if (patch) g.srcLines[line] = saved;
     }
     if (!pos) {
         // Blank lines (and anything outside the rendered blocks) point at
