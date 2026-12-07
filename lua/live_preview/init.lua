@@ -100,16 +100,18 @@ end
 M._augroup = nil
 M._follow_augroup = nil
 M._active_bufnr = nil
-M._last_text_by_buf = {}
 M._written_tick = {}
+-- What the browser has: the lines last pushed, their buffer, and a sequence
+-- number. Updates are sent as line diffs against it; the browser asks for the
+-- full text (resync) when its sequence number doesn't match a diff's base.
+M._sent = { seq = 0 }
+M._content_write_timer = nil
 M._server_instance = nil
 M._refresh_timer = nil
 M._refresh_bufnr = nil
 M._workspace_dir = nil
 M._token = nil          -- live-server auth token (one per server lifetime)
 M._follow_augroup = nil
-M._change_range = {}    -- {bufnr: {first, last, line_delta}}
-M._buf_attached = {}    -- {bufnr: true} tracks nvim_buf_attach
 
 ---@type {line:integer, col:integer, mode:string, text:string}|nil
 M._last_cursor = nil
@@ -382,15 +384,41 @@ local function get_content(bufnr)
 	return mermaid_fence(extract_mermaid_under_cursor(bufnr))
 end
 
---- get_content, but returns nil on failure or empty content.
+--- Content as lines; nil on failure or empty content. Markdown buffers are
+--- read as lines directly: no join, and diffing against the last push is a
+--- cheap pass of (interned) string comparisons.
 ---@param bufnr integer
----@return string|nil
-local function get_content_safe(bufnr)
-	local ok, text = pcall(get_content, bufnr)
-	if ok and text and #text > 0 then
-		return text
+---@return string[]|nil
+local function get_content_lines(bufnr)
+	local ok, lines = pcall(function()
+		if buf_kind(bufnr) == "markdown" then
+			return buf_lines(bufnr)
+		end
+		return vim.split(get_content(bufnr), "\n", { plain = true })
+	end)
+	if not ok or not lines or (#lines <= 1 and (lines[1] or "") == "") then
+		return nil
 	end
-	return nil
+	return lines
+end
+
+--- Smallest changed line range between two line arrays, or nil if equal.
+---@return {first:integer, del:integer, lines:string[]}|nil  first is 0-based
+local function diff_lines(a, b)
+	local na, nb = #a, #b
+	local f = 1
+	while f <= na and f <= nb and a[f] == b[f] do
+		f = f + 1
+	end
+	if f > na and f > nb then
+		return nil
+	end
+	local ea, eb = na, nb
+	while ea >= f and eb >= f and a[ea] == b[eb] do
+		ea = ea - 1
+		eb = eb - 1
+	end
+	return { first = f - 1, del = ea - f + 1, lines = vim.list_slice(b, f, eb) }
 end
 
 local function write_content(dir, text, bufnr)
@@ -408,75 +436,81 @@ local function write_content(dir, text, bufnr)
 end
 
 ---------------------------------------------------------------------------
--- Change range tracking (for partial renders in the browser)
----------------------------------------------------------------------------
-
-local function track_changes(bufnr)
-    if M._buf_attached[bufnr] then return end
-    local ok, result = pcall(function()
-        return vim.api.nvim_buf_attach(bufnr, false, {
-            on_lines = function(_, _, _, firstline, lastline, new_lastline)
-                local delta = (new_lastline - firstline) - (lastline - firstline)
-                local c = M._change_range[bufnr]
-                if not c then
-                    M._change_range[bufnr] = {
-                        first = firstline,
-                        last = new_lastline,
-                        line_delta = delta,
-                    }
-                else
-                    c.first = math.min(c.first, firstline)
-                    c.last = math.max(c.last, new_lastline)
-                    c.line_delta = c.line_delta + delta
-                end
-            end,
-            on_detach = function()
-                M._buf_attached[bufnr] = false
-                M._change_range[bufnr] = nil
-            end,
-        })
-    end)
-    if ok and result then
-        M._buf_attached[bufnr] = true
-    end
-end
-
----------------------------------------------------------------------------
 -- Refresh (nvim -> browser content)
 ---------------------------------------------------------------------------
+
+-- content.md only serves page (re)loads; live updates travel over the
+-- websocket. Write it once typing pauses instead of on every update.
+local function schedule_content_write()
+	if not M._content_write_timer then
+		M._content_write_timer = uv.new_timer()
+	end
+	M._content_write_timer:stop()
+	M._content_write_timer:start(500, 0, vim.schedule_wrap(function()
+		local sent = M._sent
+		if sent.lines and sent.bufnr and api.nvim_buf_is_valid(sent.bufnr) then
+			local dir = M._workspace_dir or ensure_workspace(sent.bufnr)
+			pcall(write_content, dir, table.concat(sent.lines, "\n"), sent.bufnr)
+		end
+	end))
+end
+
+--- Push `lines` of `bufnr` to the browser: a line diff against what it has,
+--- or the full text when `full`, when it has another buffer, or nothing yet.
+---@return boolean changed
+local function push_content(bufnr, lines, tick, full)
+	local sent = M._sent
+	local content = { seq = sent.seq + 1 }
+	if not full and sent.lines and sent.bufnr == bufnr then
+		local d = diff_lines(sent.lines, lines)
+		if not d then
+			return false
+		end
+		content.base = sent.seq
+		content.first = d.first
+		content.del = d.del
+		content.lines = d.lines
+	else
+		content.text = table.concat(lines, "\n")
+	end
+	M._sent = { seq = content.seq, lines = lines, bufnr = bufnr }
+	if M._server_instance then
+		pcall(ls_server.reload, M._server_instance, CONTENT_NAME, tick, content)
+	end
+	schedule_content_write()
+	return true
+end
+
+--- Push the current content of `bufnr` in full (browser hello / resync).
+local function push_full(bufnr)
+	if not bufnr or not api.nvim_buf_is_valid(bufnr) then
+		return
+	end
+	local lines = get_content_lines(bufnr)
+	if lines then
+		push_content(bufnr, lines, api.nvim_buf_get_changedtick(bufnr), true)
+	end
+end
 
 ---@return boolean changed
 local function maybe_refresh(bufnr)
 	bufnr = bufnr or api.nvim_get_current_buf()
 
-	-- Read the tick before the text: the content we write is at least this new.
+	-- Read the tick before the text: the content we push is at least this new.
 	local tick = api.nvim_buf_get_changedtick(bufnr)
-	local text = get_content_safe(bufnr)
-	if not text then
+	local lines = get_content_lines(bufnr)
+	if not lines then
 		return false
 	end
 
-	-- Grab and clear the tracked change range for this reload batch.
-	local change_range = M._change_range[bufnr]
-	M._change_range[bufnr] = nil
-
-	if M._last_text_by_buf[bufnr] == text then
+	local changed = push_content(bufnr, lines, tick, false)
+	M._written_tick[bufnr] = tick
+	if not changed then
 		-- The edit didn't change what the preview shows. Tell the browser, so a
 		-- cursor message held back for this tick is released.
-		M._written_tick[bufnr] = tick
 		broadcast({ type = "tick", tick = tick })
-		return false
 	end
-
-	local dir = M._workspace_dir or ensure_workspace(bufnr)
-	write_content(dir, text, bufnr)
-	M._last_text_by_buf[bufnr] = text
-	M._written_tick[bufnr] = tick
-
-	if M._server_instance then
-		pcall(ls_server.reload, M._server_instance, CONTENT_NAME, tick, change_range)
-	end
-	return true
+	return changed
 end
 
 local function debounced_refresh(bufnr)
@@ -630,7 +664,10 @@ local function on_browser_message(raw)
 		end
 
 		if msg.type == "hello" then
+			push_full(M._active_bufnr)
 			send_cursor_sync(M._active_bufnr, true)
+		elseif msg.type == "resync" then
+			push_full(M._active_bufnr)
 		elseif msg.type == "goto" then
 			goto_position(msg)
 		end
@@ -675,8 +712,6 @@ local function set_autocmds_for_buffer(bufnr)
 		end,
 		desc = "Live Preview cursor shape sync",
 	})
-
-	track_changes(bufnr)
 end
 
 local function set_follow_autocmd()
@@ -819,10 +854,10 @@ local function start_server(shared_dir, dir)
 end
 
 --- Server already running: point it at the current buffer's workspace.
-local function retarget_server(shared_dir, dir, tick)
+local function retarget_server(shared_dir, dir, bufnr)
 	local inst = M._server_instance
 	pcall(ls_server.update_target, inst, { shared_dir, dir })
-	pcall(ls_server.reload, inst, CONTENT_NAME, tick)
+	push_full(bufnr)
 
 	-- No browser tab connected: reopen.
 	if M.config.open_browser and ls_server.connected_client_count(inst) == 0 then
@@ -859,16 +894,15 @@ function M.start()
 	write_js(shared_dir)
 	write_index(shared_dir)
 
-	-- Per-buffer content.
+	-- Per-buffer content, for the page load; the websocket gets it on hello.
 	write_content(dir, text, bufnr)
-	M._last_text_by_buf[bufnr] = text
 	M._written_tick[bufnr] = tick
 
 	set_autocmds_for_buffer(bufnr)
 	set_follow_autocmd()
 
 	if M._server_instance then
-		retarget_server(shared_dir, dir, tick)
+		retarget_server(shared_dir, dir, bufnr)
 	elseif not start_server(shared_dir, dir) then
 		return
 	end
@@ -902,14 +936,18 @@ function M.stop()
 		M._refresh_timer = nil
 	end
 
+	if M._content_write_timer then
+		M._content_write_timer:stop()
+		M._content_write_timer:close()
+		M._content_write_timer = nil
+	end
+
 	M._active_bufnr = nil
-	M._last_text_by_buf = {}
+	M._sent = { seq = 0 }
 	M._written_tick = {}
 	M._workspace_dir = nil
 	M._last_cursor = nil
 	M._token = nil
-    M._change_range = {}
-    M._buf_attached = {}
 end
 
 return M

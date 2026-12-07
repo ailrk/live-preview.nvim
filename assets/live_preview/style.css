@@ -311,7 +311,13 @@ header h1 {
     padding: 2rem 2rem 4rem;
 }
 
-#content > *:first-child {
+/* Render chunks (see chunks.js) are layout-transparent. */
+#content > .md-chunk {
+    display: contents;
+}
+
+#content > *:first-child,
+#content > .md-chunk:first-child > *:first-child {
     margin-top: 0;
 }
 

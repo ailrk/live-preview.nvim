@@ -41,12 +41,12 @@ local function frame_text(payload)
         header = header .. string.char(bit.band(len, 0xFF))
     else
         header = header .. string.char(127)
-        -- Write 64-bit length (big-endian)
-        -- Luajist bit library works on 32 bit signed integer, if we have
-        -- message larger than 2^31 (2GB) this will overflow.
-        -- In practice we probably never have any message larger than 2GB, but
-        -- it's important to note here.
-        for i = 7, 0, -1 do
+        -- Write 64-bit length (big-endian). LuaJIT's bit ops are 32-bit and
+        -- take shift counts mod 32, so the high four bytes are written as
+        -- zeros explicitly (rshift(len, 32) would be len again). Caps
+        -- messages at 4GB, far beyond anything we send.
+        header = header .. string.rep(string.char(0), 4)
+        for i = 3, 0, -1 do
             header = header .. string.char(bit.band(bit.rshift(len, i * 8), 0xFF))
         end
     end

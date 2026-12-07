@@ -20,11 +20,16 @@ function M.file_exists(path)
 	return stat and stat.type == "file"
 end
 
+-- Atomic: written to a temp file and renamed over `path`, so a concurrent
+-- reader (the HTTP server streaming it) sees the old or the new file, never
+-- a truncated or half-written one.
 function M.write_text(path, text)
 	M.mkdirp(dirname(path))
-	local fd = assert(vim.loop.fs_open(path, "w", 420)) -- 0644
+	local tmp = path .. ".tmp"
+	local fd = assert(vim.loop.fs_open(tmp, "w", 420)) -- 0644
 	assert(vim.loop.fs_write(fd, text, 0))
 	assert(vim.loop.fs_close(fd))
+	assert(vim.loop.fs_rename(tmp, path))
 end
 
 function M.read_text(path)

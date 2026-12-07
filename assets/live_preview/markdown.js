@@ -6,6 +6,8 @@ const YAML_MODE = document.documentElement.dataset.yamlMode || 'panel';
 export let md = null;
 export let capturedFrontMatter = null;
 
+export function resetFrontMatter() { capturedFrontMatter = null; }
+
 export function updateFrontMatterPanel() {
     const panel = $('fm-panel');
     if (!panel) return;
@@ -58,7 +60,7 @@ export function setupMarkdown() {
     // mode "raw" skips the rule so the text renders as ordinary markdown.
     if (YAML_MODE !== 'raw') {
         md.block.ruler.before('table', 'front_matter', function (state, startLine, endLine, silent) {
-            if (startLine !== 0 || state.blkIndent !== 0) return false;
+            if (startLine !== 0 || state.blkIndent !== 0 || state.env.lpNoFrontMatter) return false;
             if (state.src.slice(state.bMarks[0], state.eMarks[0]) !== '---') return false;
             let closed = -1;
             for (let next = startLine + 1; next < endLine; next++) {
@@ -149,7 +151,7 @@ export function setupMarkdown() {
             : '';
         if (info === 'mermaid') {
             const encoded = encodeURIComponent(token.content);
-            const stableId = 'mmd-' + idx;
+            const stableId = 'mmd-' + (env.idPrefix || '') + idx;
             return `<div class="mermaid-block source-line"${lineAttr} id="${stableId}" data-mermaid-source="${encoded}" data-graph="mermaid">
                         <button class="mermaid-expand-btn" title="Expand diagram" data-expand="${stableId}">
                             <svg width="16" height="16" viewBox="0 0 24 24" fill="none">

@@ -1,5 +1,6 @@
 import g, { showContent, applyBottomPadding, $ } from "./global.js";
-import { md, updateFrontMatterPanel} from "./markdown.js";
+import { md, updateFrontMatterPanel, resetFrontMatter } from "./markdown.js";
+import { splitChunks, parseEdit, chunkIndexAt as chunkIndexOf } from "./chunks.js";
 import { renderMermaidBlock } from "./mermaid.js";
 
 // Live-reload auth token, stashed in sessionStorage to survive refresh.
@@ -23,11 +24,9 @@ let scrollSyncPaused = false;
 let scrollSyncPauseTimer = null;
 let lastScrollData = null;
 
-let lastContent = null;
+let docSeq = null;     // sequence number of the content on screen (see init.lua M._sent)
 let wsConnected = false;
 let sock = null;
-let cachedSourceBlocks = null; // invalidated after each content update
-let cachedFullEnv = null;      // env from last full md.parse(), for reference links in partial renders
 
 // Cursor/content ordering. In insert mode nvim's cursor message arrives before
 // the content it belongs to (the content is pushed right after). Drawing the
@@ -74,7 +73,7 @@ export function connectWS() {
             const data = JSON.parse(event.data);
             switch (data.type) {
                 case "reload":
-                    await sync(false, data.tick ?? null, data.changedFirst ?? null, data.changedLast ?? null, data.lineDelta ?? 0);
+                    await sync(false, data.tick ?? null, data);
                     break;
                 case "tick":
                     // nvim saw an edit that left the rendered content unchanged
@@ -129,83 +128,45 @@ async function fetchContent() {
     }
 }
 
-async function syncImpl(initial = false, tick = null, changedFirst = null, changedLast = null, lineDelta = 0) {
+async function syncImpl(initial = false, tick = null, msg = null) {
     // markdown-it isn't set up yet. A reload that arrives this early is safe
     // to drop: the initial sync fetches the latest content anyway.
     if (!md) return;
 
-    const text = await fetchContent();
-    if (text == null) {
-        if (initial) setStatus('Waiting for content...');
-        return;
-    }
-    if (!initial && text === lastContent) { settleCursor(tick); return; }
-    lastContent = text;
-    g.srcLines = text.split('\n');
-
-    // Attempt a cheap slice render when only a small region changed and the
-    // change range is known. The 20% guard inside tryPartialRender falls back
-    // to full render if the slice is too large to be worth it.
-    if (!initial && changedFirst != null && changedLast != null && g.srcLines.length > 2000) {
-        const done = await tryPartialRender(tick, changedFirst, changedLast, lineDelta);
-        if (done === true) return;           // partial render succeeded
-        if (done === null) {                 // unclosed fence: hold current DOM, just move cursor
-            settleCursor(tick);
-            return;
-        }
-        // done === false: fall through to full render
-    }
-
+    let changed;
     try {
-        const env = {};
-        const tokens = md.parse(text, env);
-        cachedFullEnv = env;
-        const html = md.renderer.render(tokens, md.options, env);
+        if (msg && msg.base != null) {
+            // A line diff. It applies only on top of the content it was made
+            // against; otherwise ask nvim for the full text.
+            if (!chunks || docSeq !== msg.base) {
+                docSeq = null;
+                sendToNvim({ type: 'resync' });
+                return;
+            }
+            const ins = Array.isArray(msg.lines) ? msg.lines : [];
+            spliceLines(msg.first, msg.del, ins);
+            docSeq = msg.seq;
+            changed = renderEdit(msg.first, msg.del, ins.length);
+        } else {
+            // Full text: pushed by nvim, or fetched on page load.
+            const text = msg && msg.text != null ? msg.text : await fetchContent();
+            if (text == null) {
+                if (initial) setStatus('Waiting for content...');
+                return;
+            }
+            docSeq = msg ? (msg.seq ?? null) : null;
+            // A fetched file may lag behind the buffer (it's written lazily),
+            // and a push that arrived before markdown-it was ready was
+            // dropped: ask for the current text.
+            if (!msg) sendToNvim({ type: 'resync' });
+            g.srcLines = text.replace(/\r\n?/g, '\n').split('\n');
+            changed = renderChunks(initial);
+        }
         updateFrontMatterPanel();
-
         showContent();
 
-        if (window.morphdom) {
-            const wrapper = document.createElement('div');
-            wrapper.id = 'content';
-            wrapper.innerHTML = html;
-            rewriteRelativeImages(wrapper);
-
-            window.morphdom(g.contentEl, wrapper, {
-                childrenOnly: false,
-                getNodeKey: function (node) {
-                    if (node.nodeType === 1) {
-                        if (node.getAttribute && node.getAttribute('data-graph') === 'mermaid') {
-                            return node.id;
-                        }
-                        return node.id || null;
-                    }
-                    return null;
-                },
-                onBeforeElUpdated: function (fromEl, toEl) {
-                    if (fromEl.classList && fromEl.classList.contains('mermaid-rendered') &&
-                        fromEl.dataset.mermaidSource === toEl.dataset.mermaidSource) {
-                        // Keep the rendered SVG, but refresh the source range
-                        // so cursor sync stays correct after edits above it.
-                        if (toEl.dataset.sourceLine != null) fromEl.dataset.sourceLine = toEl.dataset.sourceLine;
-                        if (toEl.dataset.sourceEnd != null) fromEl.dataset.sourceEnd = toEl.dataset.sourceEnd;
-                        return false;
-                    }
-                    if (fromEl.tagName === 'DETAILS' && fromEl.hasAttribute('open')) {
-                        toEl.setAttribute('open', '');
-                    }
-                    return true;
-                },
-            });
-        } else {
-            // Fallback to full page update
-            g.contentEl.innerHTML = html;
-            rewriteRelativeImages(g.contentEl);
-        }
-
-        cachedSourceBlocks = null;
         applyBottomPadding();
-        attachCopyButtons();
+        for (const el of changed) attachCopyButtons(el);
 
         // Place the cursor before the diagrams render: they can be slow (the
         // mermaid module may still be downloading) and the ResizeObserver
@@ -213,284 +174,266 @@ async function syncImpl(initial = false, tick = null, changedFirst = null, chang
         // first render so the cursor starts in view.
         settleCursor(tick, initial);
 
-        const blocks = g.contentEl.querySelectorAll('.mermaid-block[data-mermaid-source]:not(.mermaid-rendered)');
-        for (const block of blocks) {
-            await renderMermaidBlock(block);
+        for (const el of changed) {
+            const blocks = el.querySelectorAll('.mermaid-block[data-mermaid-source]:not(.mermaid-rendered)');
+            for (const block of blocks) await renderMermaidBlock(block);
         }
 
         setStatus('Updated ' + nowTime());
     } catch (e) {
         console.error('[live-preview] render error:', e);
+        chunks = null;
+        docSeq = null;
         g.contentEl.innerHTML = '<pre style="white-space:pre-wrap;padding:1rem">' +
-            text.replace(/&/g, '&amp;').replace(/</g, '&lt;') + '</pre>';
+            g.srcLines.join('\n').replace(/&/g, '&amp;').replace(/</g, '&lt;') + '</pre>';
         setStatus('Render error: ' + e.message);
     }
 }
 
-// Offset token source maps so a slice render (starting at renderFirst > 0)
-// produces correct data-source-line attributes.
-function fixTokenMaps(tokens, offset) {
+/************************************************************
+ * Chunked rendering
+ *
+ * The source is split into chunks (see chunks.js), each rendered on its own
+ * into a <div class="md-chunk">. On an update the new chunk list is diffed
+ * against the old one by text: the unchanged leading and trailing chunks are
+ * kept, only the ones in between are re-rendered. Kept trailing chunks only
+ * get the line delta recorded on their wrapper (see shiftChunk).
+ ************************************************************/
+
+let chunks = null;       // [{start, end, text, el}] as currently in the DOM
+let docRefs = {};        // reference definitions of the whole document
+let chunkSerial = 0;
+
+const REF_DEF = /^ {0,3}\[[^\]]+\]:/m;
+
+const MORPH_OPTS = {
+    childrenOnly: true,
+    getNodeKey(node) {
+        return node.nodeType === 1 ? (node.id || null) : null;
+    },
+    onBeforeElUpdated(fromEl, toEl) {
+        if (fromEl.classList && fromEl.classList.contains('mermaid-rendered') &&
+            fromEl.dataset.mermaidSource === toEl.dataset.mermaidSource) {
+            // Keep the rendered SVG, but refresh the source range
+            // so cursor sync stays correct after edits above it.
+            if (toEl.dataset.sourceLine != null) fromEl.dataset.sourceLine = toEl.dataset.sourceLine;
+            if (toEl.dataset.sourceEnd != null) fromEl.dataset.sourceEnd = toEl.dataset.sourceEnd;
+            return false;
+        }
+        if (fromEl.tagName === 'DETAILS' && fromEl.hasAttribute('open')) {
+            toEl.setAttribute('open', '');
+        }
+        return true;
+    },
+};
+
+// Apply a line diff to g.srcLines in place.
+function spliceLines(first, del, ins) {
+    const lines = g.srcLines;
+    if (ins.length < 10000) lines.splice(first, del, ...ins);
+    else g.srcLines = lines.slice(0, first).concat(ins, lines.slice(first + del));
+}
+
+// Offset token source maps from chunk-relative to absolute lines.
+function offsetTokenMaps(tokens, offset) {
     for (const t of tokens) {
         if (t.map) t.map = [t.map[0] + offset, t.map[1] + offset];
-        if (t.children) fixTokenMaps(t.children, offset);
+        if (t.children) offsetTokenMaps(t.children, offset);
     }
 }
 
-// Return the direct child of g.contentEl that contains el, or null.
-function topLevelContainer(el) {
-    let cur = el;
-    while (cur.parentElement && cur.parentElement !== g.contentEl) cur = cur.parentElement;
-    return cur.parentElement === g.contentEl ? cur : null;
+function renderChunkHtml(c, id) {
+    // idPrefix keeps generated ids (mermaid blocks) unique across chunks.
+    const env = { references: { ...docRefs }, idPrefix: id + '-' };
+    if (c.start !== 0) env.lpNoFrontMatter = true;
+    // A chunk followed by another ends in a line break in the full document;
+    // without it the chunk's trailing blank line is dropped from token maps.
+    const src = c.end < g.srcLines.length ? c.text + '\n' : c.text;
+    const tokens = md.parse(src, env);
+    // Before rendering: renderers read token maps (math reads g.srcLines).
+    offsetTokenMaps(tokens, c.start);
+    return md.renderer.render(tokens, md.options, env);
 }
 
-// Re-render only the DOM blocks that overlap with [changedFirst, changedLast].
-// Falls back (returns false) for: reference definitions, raw HTML blocks in the
-// slice, multiple outermost blocks, or >20% of the document. Blocks nested inside
-// a raw-HTML container are swapped in-place within their parent rather than at
-// the contentEl level, since the container must not be touched.
-async function tryPartialRender(tick, changedFirst, changedLast, lineDelta = 0) {
-    if (!cachedSourceBlocks) {
-        cachedSourceBlocks = Array.from(g.contentEl.querySelectorAll('[data-source-line]'));
+function newChunkEl(c) {
+    const el = document.createElement('div');
+    el.className = 'md-chunk';
+    el.dataset.chunkId = String(++chunkSerial);
+    el.innerHTML = renderChunkHtml(c, el.dataset.chunkId);
+    rewriteRelativeImages(el);
+    return el;
+}
+
+// Re-render an existing chunk element in place, keeping its id so morphdom
+// matches the same mermaid blocks (and keeps their rendered SVGs).
+function morphChunkEl(el, c) {
+    const html = renderChunkHtml(c, el.dataset.chunkId);
+    if (window.morphdom) {
+        const next = document.createElement('div');
+        next.innerHTML = html;
+        rewriteRelativeImages(next);
+        window.morphdom(el, next, MORPH_OPTS);
+    } else {
+        el.innerHTML = html;
+        rewriteRelativeImages(el);
     }
-    if (!cachedSourceBlocks.length) return false;
+    el.lineShift = 0;   // re-rendered with absolute lines
+    el.blocks = null;
+}
 
-    // Bail if changed lines contain reference/footnote definitions – those
-    // affect rendering of blocks outside the slice.
-    const changedSlice = g.srcLines.slice(changedFirst, changedLast + 1);
-    if (changedSlice.some(l => /^\s*\[/.test(l) && /\]:/.test(l))) return false;
+// Moving a kept chunk doesn't touch its elements: the delta is recorded on the
+// wrapper and added on read (srcLine/srcEnd). Rewriting every data-source-line
+// below an edit near the top of a large document made each keystroke O(doc).
+function moveChunk(c, delta) {
+    if (!delta) return;
+    c.start += delta;
+    c.end += delta;
+    c.el.lineShift = (c.el.lineShift || 0) + delta;
+}
 
-    // Binary-search for the upper bound: first index where sourceLine > changedLast.
-    // All elements [0, ub) have sourceLine <= changedLast and are candidates for overlap.
-    // This bound is reused for the gap case and the HTML-block check below.
-    let ub = cachedSourceBlocks.length;
-    { let lo = 0; while (lo < ub) { const mid = (lo + ub) >> 1; if (+cachedSourceBlocks[mid].dataset.sourceLine <= changedLast) lo = mid + 1; else ub = mid; } }
+// Absolute source range of an annotated element: the line numbers it was
+// rendered with plus the shift of its chunk since then.
+function chunkShift(el) {
+    const c = el.closest('.md-chunk');
+    return c ? (c.lineShift || 0) : 0;
+}
+function srcLine(el) { return +el.dataset.sourceLine + chunkShift(el); }
+function srcEnd(el) { return +el.dataset.sourceEnd + chunkShift(el); }
 
-    // Collect overlapping blocks and their indices (index needed later for descBlocks).
-    const overlapping = [], overlappingIdxs = [];
-    for (let i = 0; i < ub; i++) {
-        const el = cachedSourceBlocks[i];
-        if (+el.dataset.sourceEnd > changedFirst) { overlapping.push(el); overlappingIdxs.push(i); }
+// Annotated elements of a chunk, in source order (cached until re-rendered).
+function chunkBlocks(el) {
+    if (!el.blocks) el.blocks = Array.from(el.querySelectorAll('[data-source-line]'));
+    return el.blocks;
+}
+
+function chunkIndexAt(line) {
+    return chunkIndexOf(chunks, line);
+}
+
+function withText(c) {
+    return { start: c.start, end: c.end, text: g.srcLines.slice(c.start, c.end).join('\n'), el: null };
+}
+
+// Replace the chunks `old` (consecutive, currently in the DOM, followed by
+// `anchor` or at the end) with `next`. A chunk whose text is unchanged keeps
+// its element, moved if its start changed; the rest are re-rendered, reusing
+// leftover elements in order so morphdom can patch them. Returns the
+// re-rendered elements.
+function reconcile(old, next, anchor) {
+    const keep = (o, c) => {
+        c.el = o.el;
+        c.el.lineShift = (c.el.lineShift || 0) + c.start - o.start;
+    };
+    // Unchanged ends (the common case: one edited chunk in between).
+    let p = 0;
+    while (p < old.length && p < next.length && old[p].text === next[p].text) {
+        keep(old[p], next[p]);
+        p++;
     }
-
-    // Gap case: changed range falls between blocks. ub is already the first index
-    // after the gap — no second binary search needed.
-    if (!overlapping.length && ub < cachedSourceBlocks.length) {
-        overlapping.push(cachedSourceBlocks[ub]);
-        overlappingIdxs.push(ub);
+    let s = 0;
+    while (s < old.length - p && s < next.length - p
+        && old[old.length - 1 - s].text === next[next.length - 1 - s].text) {
+        keep(old[old.length - 1 - s], next[next.length - 1 - s]);
+        s++;
     }
+    const oldMid = old.slice(p, old.length - s);
+    const newMid = next.slice(p, next.length - s);
+    if (s > 0) anchor = next[next.length - s].el;
 
-    if (!overlapping.length) return false;
-
-    if (overlapping.some(el => el.dataset.kind === 'html')) return false;
-
-    // Keep only outermost blocks (no ancestor also in overlapping).
-    const overlappingSet = new Set(overlapping);
-    const outermost = overlapping.filter(el => {
-        let p = el.parentElement;
-        while (p && p !== g.contentEl) {
-            if (overlappingSet.has(p)) return false;
-            p = p.parentElement;
-        }
-        return true;
-    });
-
-    if (outermost.length > 1) return false;
-
-    // Resolve each outermost block to its direct-child-of-contentEl container
-    // (e.g. a <pre> lives inside a <div class="code-wrap">).
-    const containers = [...new Set(outermost.map(topLevelContainer))];
-    if (containers.some(c => !c)) return false;
-    containers.sort((a, b) =>
-        a === b ? 0 : (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
-
-    let isNested = topLevelContainer(outermost[0]) !== outermost[0];
-
-    let renderFirst = +outermost[0].dataset.sourceLine;
-    // When lines were inserted/deleted, the block's sourceEnd in the new content
-    // is shifted by lineDelta — extend (or shrink) the render slice accordingly.
-    let renderLast  = +outermost[outermost.length - 1].dataset.sourceEnd + lineDelta;
-
-    // For markdown-generated containers (ul, ol, table) the annotated unit is a
-    // child element (<li>, <tr>). Rendering just one child line produces a whole
-    // new container (<ul>…</ul>) that the isNested branch would insert *inside*
-    // the existing container, adding an extra level of nesting on every keystroke.
-    // Widen the render range to cover the full parent container instead and treat
-    // it as non-nested so the whole container is replaced in one shot.
-    if (isNested && /^(UL|OL|TABLE|THEAD|TBODY|TFOOT)$/.test(containers[0].tagName)) {
-        // Scan outward from outermost[0]'s known index instead of filtering all blocks.
-        const ownIdx = overlappingIdxs[0];
-        let dFirst = +outermost[0].dataset.sourceLine, dLast = +outermost[0].dataset.sourceEnd;
-        for (let i = ownIdx - 1; i >= 0 && containers[0].contains(cachedSourceBlocks[i]); i--) {
-            dFirst = Math.min(dFirst, +cachedSourceBlocks[i].dataset.sourceLine);
-            dLast  = Math.max(dLast,  +cachedSourceBlocks[i].dataset.sourceEnd);
-        }
-        for (let i = ownIdx + 1; i < cachedSourceBlocks.length && containers[0].contains(cachedSourceBlocks[i]); i++) {
-            dFirst = Math.min(dFirst, +cachedSourceBlocks[i].dataset.sourceLine);
-            dLast  = Math.max(dLast,  +cachedSourceBlocks[i].dataset.sourceEnd);
-        }
-        renderFirst = dFirst;
-        renderLast  = dLast + lineDelta;
-        isNested = false;
+    // Unchanged chunks in between (edits far apart batched into one diff).
+    const byText = new Map();
+    for (const o of oldMid) {
+        const list = byText.get(o.text);
+        if (list) list.push(o); else byText.set(o.text, [o]);
     }
-
-    // If new lines were inserted before the first overlapping block (changedFirst falls
-    // in a gap between blocks), the slice would start AFTER those new lines and miss
-    // them. Extend renderFirst back to changedFirst so the new content is included.
-    // Safe because the bail-out above (outermost.length > 1) guarantees there are no
-    // annotated DOM nodes in [changedFirst, renderFirst) — if there were, they would
-    // also be in overlapping and we would have already bailed.
-    if (changedFirst < renderFirst) renderFirst = changedFirst;
-
-    // Bail only when renderLast is strictly negative: slice(n, negative) silently
-    // wraps to slice(n, length+renderLast) = nearly the full document, corrupting
-    // the DOM. renderLast === 0 or renderLast <= renderFirst (empty / inverted slice)
-    // is a valid "delete this block" case — the render produces no children and
-    // the removal loop removes the stale DOM node.
-    if (renderLast < 0) return false;
-
-    // Don't bother when the slice is more than 20 % of the document.
-    if (renderLast - renderFirst > g.srcLines.length * 0.2) return false;
-
-    // Binary-search for upper bound at renderLast (may be > changedLast so extend ub).
-    let renderUb = ub;
-    if (renderLast > changedLast) {
-        let lo = ub, hi = cachedSourceBlocks.length;
-        while (lo < hi) { const mid = (lo + hi) >> 1; if (+cachedSourceBlocks[mid].dataset.sourceLine < renderLast) lo = mid + 1; else hi = mid; }
-        renderUb = lo;
-    }
-    const outermostSet = new Set(outermost);
-    for (let i = 0; i < renderUb; i++) {
-        const el = cachedSourceBlocks[i];
-        if (el.dataset.kind === 'html' && !outermostSet.has(el) && +el.dataset.sourceEnd > renderFirst) return false;
+    const used = new Set();
+    for (const c of newMid) {
+        const o = byText.get(c.text)?.shift();
+        if (o) { keep(o, c); used.add(o); }
     }
 
-    // Bail if the render slice has an unclosed code fence. md.parse would
-    // swallow everything after the opening fence as code content, corrupting the
-    // DOM. A closing fence must use the same character, same-or-longer run, and
-    // carry no info string (a line like "```lang" inside a fence is content).
-    {
-        let fenceChar = null, fenceLen = 0;
-        for (const line of g.srcLines.slice(renderFirst, renderLast)) {
-            const m = line.match(/^[ \t]{0,3}(`{3,}|~{3,})/);
-            if (!m) continue;
-            const ch = m[1][0], len = m[1].length;
-            if (!fenceChar) {
-                fenceChar = ch; fenceLen = len;
-            } else if (ch === fenceChar && len >= fenceLen && line.slice(m[0].length).trim() === '') {
-                fenceChar = null; fenceLen = 0;
-            }
-        }
-        if (fenceChar !== null) {
-            // Slice has an unclosed fence. This can happen when lineDelta drift
-            // shrinks sourceEnd by one or a few lines, cutting the closing fence
-            // out of the slice. Scan just past renderLast to recover it.
-            let recoveredLast = renderLast;
-            for (let i = renderLast; i < Math.min(renderLast + 5, g.srcLines.length); i++) {
-                const line = g.srcLines[i];
-                const m = line.match(/^[ \t]{0,3}(`{3,}|~{3,})/);
-                if (m && m[1][0] === fenceChar && m[1].length >= fenceLen &&
-                        line.slice(m[0].length).trim() === '') {
-                    recoveredLast = i + 1;
-                    fenceChar = null;
-                    break;
-                }
-            }
-            if (fenceChar !== null) return null; // genuinely unclosed: defer
-            if (recoveredLast - renderFirst > g.srcLines.length * 0.2) return false;
-            renderLast = recoveredLast;
-        }
-    }
-
-    try {
-        const sliceText = g.srcLines.slice(renderFirst, renderLast).join('\n');
-        const env = cachedFullEnv ? { ...cachedFullEnv } : {};
-        const tokens = md.parse(sliceText, env);
-        if (renderFirst > 0) fixTokenMaps(tokens, renderFirst);
-        const html = md.renderer.render(tokens, md.options, env);
-
-        const wrapper = document.createElement('div');
-        wrapper.innerHTML = html;
-        // Give mermaid blocks a source-line-based ID so they don't collide
-        // with IDs from full renders (which use token index).
-        wrapper.querySelectorAll('.mermaid-block[id]').forEach(el => {
-            if (el.dataset.sourceLine) {
-                const newId = 'mmd-' + el.dataset.sourceLine;
-                const btn = el.querySelector('[data-expand]');
-                if (btn) btn.dataset.expand = newId;
-                el.id = newId;
-            }
-        });
-        rewriteRelativeImages(wrapper);
-
-        // Replace the affected DOM nodes.
-        const newChildren = Array.from(wrapper.children);
-        // Allow empty newChildren when renderLast <= renderFirst: that means the
-        // entire block was deleted (empty slice), so we just remove the DOM node.
-        if (!newChildren.length && renderLast > renderFirst) return false;
-
-        if (isNested) {
-            const el = outermost[0];
-            for (const newEl of newChildren) el.parentNode.insertBefore(newEl, el);
-            el.parentNode.removeChild(el);
+    // Changed chunks: morph leftover elements in order, then create new ones.
+    const spare = oldMid.filter((o) => !used.has(o));
+    const changed = [];
+    let k = 0;
+    for (const c of newMid) {
+        if (c.el) continue;
+        if (k < spare.length) {
+            c.el = spare[k++].el;
+            morphChunkEl(c.el, c);
         } else {
-            // Use cachedSourceBlocks for `after`, not nextSibling: HTML markers
-            // have raw content between them and the next annotated block.
-            // Skip descendants of the last container: if nextAnnotated is a child
-            // of containers[-1], topLevelContainer(nextAnnotated) === first, making
-            // the removal loop a no-op and duplicating the block.
-            const lastOutermostIdx = overlappingIdxs[overlappingIdxs.length - 1];
-            const lastContainer = containers[containers.length - 1];
-            let nextAnnotated = null;
-            for (let i = lastOutermostIdx + 1; i < cachedSourceBlocks.length; i++) {
-                if (!lastContainer.contains(cachedSourceBlocks[i])) {
-                    nextAnnotated = cachedSourceBlocks[i];
-                    break;
-                }
-            }
-            const after = nextAnnotated ? topLevelContainer(nextAnnotated) : null;
-            const first = containers[0];
-
-            let node = first;
-            while (node && node !== after) {
-                const nx = node.nextSibling;
-                g.contentEl.removeChild(node);
-                node = nx;
-            }
-            for (const newEl of newChildren) g.contentEl.insertBefore(newEl, after);
+            c.el = newChunkEl(c);
         }
-
-        // Shift source-line attrs on blocks that follow the replaced region.
-        // cachedSourceBlocks is sorted by source-line; binary search to the first
-        // element at or after renderLast so we skip the entire prefix in O(log n).
-        // Newly inserted elements are not in cachedSourceBlocks so they're untouched.
-        if (lineDelta !== 0) {
-            let lo = 0, hi = cachedSourceBlocks.length;
-            while (lo < hi) {
-                const mid = (lo + hi) >> 1;
-                if (+cachedSourceBlocks[mid].dataset.sourceLine < renderLast) lo = mid + 1;
-                else hi = mid;
-            }
-            for (let i = lo; i < cachedSourceBlocks.length; i++) {
-                const el = cachedSourceBlocks[i];
-                el.dataset.sourceLine = +el.dataset.sourceLine + lineDelta;
-                el.dataset.sourceEnd  = +el.dataset.sourceEnd  + lineDelta;
-            }
-        }
-        cachedSourceBlocks = null;
-        applyBottomPadding();
-        attachCopyButtons();
-        settleCursor(tick, false);
-
-        const newMmd = g.contentEl.querySelectorAll('.mermaid-block[data-mermaid-source]:not(.mermaid-rendered)');
-        for (const block of newMmd) await renderMermaidBlock(block);
-
-        setStatus('Updated ' + nowTime());
-        return true;
-    } catch (e) {
-        console.warn('[live-preview] partial render failed, falling back:', e);
-        cachedSourceBlocks = null;
-        return false;
+        changed.push(c.el);
     }
+    for (; k < spare.length; k++) spare[k].el.remove();
+
+    // Put the middle in order before the anchor, moving only what's misplaced.
+    let ref = anchor;
+    for (let m = newMid.length - 1; m >= 0; m--) {
+        const el = newMid[m].el;
+        if (el.parentNode !== g.contentEl || el.nextSibling !== ref) g.contentEl.insertBefore(el, ref);
+        ref = el;
+    }
+    return changed;
+}
+
+// Render g.srcLines from scratch, or diffed against the chunks on screen.
+// Returns the (re-)rendered chunk elements, for post-processing.
+function renderChunks(full) {
+    // The block parse re-captures front matter; reset so a removed one clears.
+    resetFrontMatter();
+    const split = splitChunks(md, g.srcLines);
+    const next = split.chunks.map(withText);
+
+    // Reference definitions changed: any chunk may render differently.
+    const refsChanged = JSON.stringify(split.references) !== JSON.stringify(docRefs);
+    docRefs = split.references;
+
+    if (!chunks || full || refsChanged
+        || !chunks.every((c) => c.el.parentNode === g.contentEl)) {
+        const frag = document.createDocumentFragment();
+        for (const c of next) frag.appendChild(c.el = newChunkEl(c));
+        g.contentEl.replaceChildren(frag);
+        chunks = next;
+        return next.map((c) => c.el);
+    }
+
+    const changed = reconcile(chunks, next, null);
+    chunks = next;
+    return changed;
+}
+
+// Render after a line diff (already applied to g.srcLines): lines
+// [first, first + del) were replaced by `insCount` lines. Re-parses only a
+// window of chunks around the edit, widened until it ends at a clean cut.
+function renderEdit(first, del, insCount) {
+    const lines = g.srcLines;
+    const delta = insCount - del;
+
+    // The block parse re-captures front matter when the window covers it.
+    if (chunks[0].end > first) resetFrontMatter();
+    const { i, j, region } = parseEdit(md, chunks, lines, first, del, insCount);
+
+    // Reference definitions are global: if the window's changed, re-render
+    // everything against the new set.
+    const oldWindow = chunks.slice(i, j);
+    const oldText = oldWindow.map((c) => c.text).join('\n');
+    if (REF_DEF.test(oldText) || REF_DEF.test(region.text)) {
+        // Front matter holds no definitions; don't let this re-capture it.
+        const env = { lpNoFrontMatter: true };
+        md.block.parse(oldText, md, env, []);
+        if (JSON.stringify(env.references || {}) !== JSON.stringify(region.references)) {
+            return renderChunks(true);
+        }
+    }
+
+    for (let k = j; k < chunks.length; k++) moveChunk(chunks[k], delta);
+    const next = region.chunks.map(withText);
+    const anchor = j < chunks.length ? chunks[j].el : null;
+    const changed = reconcile(oldWindow, next, anchor);
+    chunks = chunks.slice(0, i).concat(next, chunks.slice(j));
+    return changed;
 }
 
 // Serialize renders: a "reload" can arrive while the previous render is still
@@ -503,8 +446,8 @@ function enqueue(fn) {
     return syncChain;
 }
 
-export function sync(initial = false, tick = null, changedFirst = null, changedLast = null, lineDelta = 0) {
-    return enqueue(() => syncImpl(initial, tick, changedFirst, changedLast, lineDelta));
+export function sync(initial = false, tick = null, msg = null) {
+    return enqueue(() => syncImpl(initial, tick, msg));
 }
 
 /************************************************************
@@ -663,7 +606,7 @@ function scanAtoms(src, upto) {
 // Images get the cursor drawn over them; math gets a bar placed in proportion
 // to the position inside the formula (KaTeX has no source map).
 function atomUnderCursor(hit, line, col) {
-    const s = +hit.dataset.sourceLine, e = +hit.dataset.sourceEnd;
+    const s = srcLine(hit), e = srcEnd(hit);
     const lines = [];
     for (let l = s; l < e; l++) lines.push(g.srcLines[l] ?? '');
     let idx = col;
@@ -687,7 +630,7 @@ function atomUnderCursor(hit, line, col) {
 // Display math: no way to ask KaTeX where a source column lands, so place the
 // cursor proportionally: the row from the source line, the x from the column.
 function locateInMathBlock(hit, line, col) {
-    const s = +hit.dataset.sourceLine, e = +hit.dataset.sourceEnd;
+    const s = srcLine(hit), e = srcEnd(hit);
     const b = (hit.querySelector('.katex') || hit).getBoundingClientRect();
     const rows = [];
     for (let l = s; l < e; l++) {
@@ -797,7 +740,7 @@ function offsetOfNonWs(nodes, target) {
 }
 
 function locateInHtml(marker, next, line, col, wantWidth) {
-    const s = +marker.dataset.sourceLine, e = +marker.dataset.sourceEnd;
+    const s = srcLine(marker), e = srcEnd(marker);
     const lines = [];
     for (let l = s; l < e; l++) lines.push(g.srcLines[l] ?? '');
     let idx = col;
@@ -889,30 +832,46 @@ function rowTarget(tr, s, col) {
     };
 }
 
+// The annotated element after els[idx], continuing into the following
+// chunks when els (the blocks of chunk ci) runs out.
+function nextBlock(els, idx, ci) {
+    if (idx + 1 < els.length) return els[idx + 1];
+    if (ci < 0) return null;
+    for (let k = ci + 1; k < chunks.length; k++) {
+        const b = chunkBlocks(chunks[k].el);
+        if (b.length) return b[0];
+    }
+    return null;
+}
+
 // (line, utf16 col) -> client-space rect, or null
 function locateCursor(line, col, wantWidth) {
-    if (!cachedSourceBlocks) {
-        cachedSourceBlocks = Array.from(g.contentEl.querySelectorAll('[data-source-line]'));
+    // Search only the chunk holding the line, not the whole document.
+    let els, ci = -1;
+    if (chunks) {
+        ci = chunkIndexAt(line);
+        els = chunkBlocks(chunks[ci].el);
+    } else {
+        els = Array.from(g.contentEl.querySelectorAll('[data-source-line]'));
     }
-    const els = cachedSourceBlocks;
     // Binary search: find first index where sourceLine > line.
     let lo = 0, hi = els.length;
     while (lo < hi) {
         const mid = (lo + hi) >> 1;
-        if (+els[mid].dataset.sourceLine > line) hi = mid; else lo = mid + 1;
+        if (srcLine(els[mid]) > line) hi = mid; else lo = mid + 1;
     }
     // Scan backward for the innermost block whose sourceEnd > line
     // (all elements before lo have sourceLine <= line by invariant).
     let hit = null, hitIdx = -1;
     for (let k = lo - 1; k >= 0; k--) {
-        if (+els[k].dataset.sourceEnd > line) { hit = els[k]; hitIdx = k; break; }
+        if (srcEnd(els[k]) > line) { hit = els[k]; hitIdx = k; break; }
     }
     if (!hit) return null;
     // A blank line points at nothing. Blocks can still span one (loose list
     // items swallow the blank lines after them), so check the text itself.
     // Code blocks are the exception: blank lines there are real content.
     if (hit.dataset.kind !== 'code' && !(g.srcLines[line] ?? '').trim()) return null;
-    const s = +hit.dataset.sourceLine, e = +hit.dataset.sourceEnd;
+    const s = srcLine(hit), e = srcEnd(hit);
     const box = () => { const b = hit.getBoundingClientRect(); return { x: b.left, y: b.top, h: 18, w: 0 }; };
 
     if (hit.classList.contains('mermaid-block')) return box();
@@ -923,7 +882,7 @@ function locateCursor(line, col, wantWidth) {
         return { x: b.left, y: b.top, h: b.height, w: 0 };
     }
 
-    if (hit.dataset.kind === 'html') return locateInHtml(hit, els[hitIdx + 1] || null, line, col, wantWidth);
+    if (hit.dataset.kind === 'html') return locateInHtml(hit, nextBlock(els, hitIdx, ci), line, col, wantWidth);
     if (hit.dataset.kind === 'math') return locateInMathBlock(hit, line, col);
 
     let nodes, offset;
@@ -1119,8 +1078,8 @@ function rewriteRelativeImages(rootEl) {
     });
 }
 
-function attachCopyButtons() {
-    g.contentEl.querySelectorAll('.code-wrap').forEach(wrap => {
+function attachCopyButtons(root = g.contentEl) {
+    root.querySelectorAll('.code-wrap').forEach(wrap => {
         if (wrap.querySelector('.copy-btn')) return;
         const pre = wrap.querySelector('pre');
         if (!pre) return;
@@ -1193,7 +1152,7 @@ function sourceColFor(s, target, blockMarkers = true) {
 
 // (block element, caret) -> { line, col } in content.md; col is UTF-16.
 function sourcePosFor(hit, node, offset) {
-    const s = +hit.dataset.sourceLine, e = +hit.dataset.sourceEnd;
+    const s = srcLine(hit), e = srcEnd(hit);
     const L = (l) => g.srcLines[l] || '';
     const none = { line: s, col: 0 };
 
@@ -1286,7 +1245,7 @@ export function setupScrollSync() {
                 above = b;
             }
             if (!above) return;
-            pos = { line: +above.dataset.sourceLine, col: 0 };
+            pos = { line: srcLine(above), col: 0 };
         }
         jumpNvimTo(pos.line, pos.col);
     });

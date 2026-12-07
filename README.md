@@ -13,7 +13,7 @@ Markdown preview in the browser, update as you type, follows your cursor.
 - YAML frontmatter panel
 - Stand alone plugin, no extra dependencies
 - One server per Neovim instance on a free port
-- Handles large files smoothly — 40,000 lines with no hiccup (entire *The Brothers Karamazov*)
+- Handles very large files smoothly (100,000+)
 
 ![demo1](https://github.com/user-attachments/assets/2523fa84-f8d5-4fdd-bdbd-000c7d268c9a)
 
@@ -62,6 +62,16 @@ Defaults shown for the common ones:
 ```
 
 See `lua/live_preview/init.lua` for the full list.
+
+## Large files
+
+When editing small files, `live-preview.nvim` simply update the whole file.
+
+When the file is larger then 10,000 lines, `live-preview.nvim` will split the
+markdown into a tree and update each chunk on demand. This guarantees edits are
+fast everywhere.
+
+The preview should be responsive as long as the editor can handle the file.
 
 ## Offline
 

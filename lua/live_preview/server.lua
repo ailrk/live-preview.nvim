@@ -486,19 +486,17 @@ function S.update_target(inst, new_roots)
 end
 
 -- Live-reload controls
----@type fun(inst: ServerInstance, reason_path: string, tick: integer, change_range: table?)
-function S.reload(inst, reason_path, tick, change_range)
+-- `content`, when given, is merged into the message: the new content itself
+-- (full text or a line diff), so the browser needn't fetch the file.
+---@type fun(inst: ServerInstance, reason_path: string, tick: integer, content: table?)
+function S.reload(inst, reason_path, tick, content)
     local msg = {
         type = "reload",
         ts = (":%d"):format(os.time()),
         path = tostring(reason_path or ""),
         tick = tick,
     }
-    if change_range then
-        msg.changedFirst = change_range.first
-        msg.changedLast  = change_range.last
-        msg.lineDelta    = change_range.line_delta or 0
-    end
+    for k, v in pairs(content or {}) do msg[k] = v end
     ws.broadcast(inst, msg)
 end
 
