@@ -2,7 +2,9 @@
 
 [demo2](https://github.com/user-attachments/assets/c57f796a-6427-48d9-b1f7-0dfee58c7027)
 
-Markdown preview in the browser, update as you type, follows your cursor.
+Markdown preview for nvim, update as you type, follows your cursor.
+
+[website](https://ailrk.github.io/live-preview.nvim/)
 
 - Live reload
 - Bidirectional cursor synchronization
