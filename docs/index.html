@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>live-preview.nvim</title>
+<meta name="description" content="Markdown preview in the browser for Neovim. Updates as you type, follows your cursor.">
+<style>
+:root {
+  --bg: #f7f5ef; --fg: #26241f; --muted: #7a756b; --rule: #d9d4c7;
+  --tag: #2f6f3e; --link: #1d5fb4; --hl: #fff1a8; --code: #ece8dd;
+  --band: #121212; --band-fg: #cfcac0;
+  --mono: "JetBrains Mono", "Iosevka", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #1a1916; --fg: #dcd7cc; --muted: #8b857a; --rule: #34312b;
+          --tag: #8fc78f; --link: #86b4ec; --hl: #4a4220; --code: #24221e; --band: #0c0c0b; }
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.7 var(--mono); }
+a { color: var(--link); text-decoration: none; }
+a:hover { text-decoration: underline; }
+::selection { background: var(--hl); }
+
+/* top band */
+.band { background: var(--band); color: var(--band-fg); padding: 22px 20px 44px; }
+.band .bar { max-width: 1100px; margin: 0 auto 22px; display: flex; flex-wrap: wrap; gap: 6px 22px; align-items: baseline; font-size: 14px; }
+.band .bar b { color: #fff; font-size: 16px; }
+.band .bar .tagline { color: #8d887e; }
+.band .bar nav { margin-left: auto; display: flex; gap: 18px; }
+.band .bar a { color: var(--band-fg); }
+.band .bar a:hover { color: #fff; }
+.band video { display: block; width: 100%; max-width: 1100px; margin: 0 auto; border: 1px solid #2a2a28; background: #000; }
+.band .install-line { max-width: 1100px; margin: 18px auto 0; font-size: 13px; color: #8d887e; display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
+.band .install-line code { color: #e8e3d8; background: #1f1e1c; padding: 4px 10px; border: 1px solid #2f2e2b; }
+
+/* help-file body */
+.layout { max-width: 1100px; margin: 0 auto; padding: 48px 20px 40px; display: grid; grid-template-columns: 220px minmax(0, 78ch); gap: 56px; justify-content: center; }
+aside { position: sticky; top: 24px; align-self: start; font-size: 13px; }
+aside .h { color: var(--muted); margin-bottom: 6px; }
+aside ol { list-style: none; padding: 0; margin: 0; counter-reset: s; }
+aside li { counter-increment: s; display: flex; gap: 8px; }
+aside li::before { content: counter(s) "."; color: var(--muted); width: 2ch; text-align: right; }
+aside a { color: var(--fg); }
+aside a::before { content: "|"; color: var(--muted); }
+aside a::after { content: "|"; color: var(--muted); }
+@media (max-width: 900px) { .layout { grid-template-columns: minmax(0, 1fr); gap: 24px; } aside { position: static; } }
+
+article > section { margin-bottom: 52px; }
+.sep { color: var(--rule); overflow: hidden; white-space: nowrap; user-select: none; line-height: 1; margin-bottom: 10px; }
+.sep::before { content: "=============================================================================="; }
+h2 { font-size: 15px; font-weight: 700; margin: 0 0 18px; display: flex; justify-content: space-between; gap: 16px; letter-spacing: .02em; }
+h2 .tag { color: var(--tag); font-weight: 400; }
+h2 .tag::before, h2 .tag::after { content: "*"; color: var(--muted); }
+p { margin: 0 0 14px; }
+.lede { font-size: 16px; }
+code { background: var(--code); padding: 1px 5px; }
+pre { margin: 0 0 16px; padding: 14px 18px; background: var(--code); overflow-x: auto; font-size: 13.5px; line-height: 1.6; border-left: 3px solid var(--rule); }
+pre code { padding: 0; background: none; }
+.c { color: var(--muted); } .s { color: var(--tag); } .k { color: #b5562b; }
+@media (prefers-color-scheme: dark) { .k { color: #e0925f; } }
+
+dl.feat { display: grid; grid-template-columns: 22ch 1fr; gap: 10px 2ch; margin: 0; }
+dl.feat dt { color: var(--tag); }
+dl.feat dd { margin: 0; }
+@media (max-width: 600px) { dl.feat { grid-template-columns: 1fr; } dl.feat dd { margin: -8px 0 6px 2ch; } }
+
+table { border-collapse: collapse; width: 100%; font-size: 13.5px; margin-bottom: 16px; }
+th, td { text-align: left; padding: 7px 12px 7px 0; vertical-align: top; border-bottom: 1px dashed var(--rule); }
+th { color: var(--muted); font-weight: 400; border-bottom-style: solid; }
+td:nth-child(1) { white-space: nowrap; }
+td:nth-child(2) { white-space: nowrap; color: var(--muted); }
+.scroll { overflow-x: auto; }
+
+figure { margin: 0 0 22px; }
+figure img { display: block; width: 100%; height: auto; border: 1px solid var(--rule); }
+.cmds td:nth-child(2) { white-space: normal; color: inherit; }
+
+.alts li { margin-bottom: 2px; }
+.modeline { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--rule); padding-top: 14px; margin-top: 8px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; }
+</style>
+</head>
+<body>
+
+<div class="band">
+  <div class="bar">
+    <b>live-preview.nvim</b>
+    <span class="tagline">markdown preview in the browser, follows your cursor</span>
+    <nav>
+      <a href="#install">install</a>
+      <a href="#options">options</a>
+      <a href="https://github.com/ailrk/live-preview.nvim">github</a>
+    </nav>
+  </div>
+  <video src="https://github.com/user-attachments/assets/c57f796a-6427-48d9-b1f7-0dfee58c7027" autoplay muted loop playsinline controls></video>
+  <div class="install-line">
+    <span>lazy.nvim:</span>
+    <code>{ "ailrk/live-preview.nvim", opts = {} }</code>
+    <span>then <code>:LivePreview</code></span>
+  </div>
+</div>
+
+<div class="layout">
+  <aside>
+    <div class="h">CONTENTS</div>
+    <ol>
+      <li><a href="#features">lp-features</a></li>
+      <li><a href="#install">lp-install</a></li>
+      <li><a href="#commands">lp-commands</a></li>
+      <li><a href="#options">lp-options</a></li>
+      <li><a href="#large">lp-large-files</a></li>
+      <li><a href="#offline">lp-offline</a></li>
+      <li><a href="#alternatives">lp-alternatives</a></li>
+    </ol>
+  </aside>
+
+  <article>
+    <section id="features">
+      <div class="sep"></div>
+      <h2>FEATURES <span class="tag">lp-features</span></h2>
+      <dl class="feat">
+        <dt>live reload</dt><dd>Updates as you type.</dd>
+        <dt>cursor sync</dt><dd>Works both ways. Click in the preview to jump there in nvim.</dd>
+        <dt>buffer follow</dt><dd>Switch buffers and the preview switches too.</dd>
+        <dt>large files</dt><dd>Fine at 100,000+ lines.</dd>
+        <dt>mermaid</dt><dd>Click a diagram to pan, zoom or export SVG.</dd>
+        <dt>math</dt><dd>KaTeX.</dd>
+        <dt>images</dt><dd>Relative paths work.</dd>
+        <dt>front matter</dt><dd>YAML in a collapsible panel.</dd>
+        <dt>outline</dt><dd>Heading sidebar.</dd>
+        <dt>no extra binary</dt><dd>Pure Lua and Javascript.</dd>
+      </dl>
+    </section>
+
+    <figure>
+      <img loading="lazy" src="https://github.com/user-attachments/assets/2523fa84-f8d5-4fdd-bdbd-000c7d268c9a" alt="Editing markdown in nvim next to the preview">
+    </figure>
+
+    <section id="install">
+      <div class="sep"></div>
+      <h2>INSTALL <span class="tag">lp-install</span></h2>
+      <p>lazy.nvim:</p>
+<pre><code>{
+  <span class="s">"ailrk/live-preview.nvim"</span>,
+  cmd = { <span class="s">"LivePreview"</span>, <span class="s">"LivePreviewStop"</span> },
+  config = <span class="k">function</span> ()
+    require(<span class="s">"live_preview"</span>).setup{}
+  <span class="k">end</span>
+}</code></pre>
+    </section>
+
+    <section id="commands">
+      <div class="sep"></div>
+      <h2>COMMANDS <span class="tag">lp-commands</span></h2>
+      <table class="cmds">
+        <tr><td>:LivePreview</td><td>Start (or restart) the preview</td></tr>
+        <tr><td>:LivePreviewStop</td><td>Stop the server</td></tr>
+      </table>
+      <p>In <code>.mmd</code> / <code>.mermaid</code> files the whole buffer is rendered. In other filetypes, the mermaid block under the cursor is.</p>
+    </section>
+
+    <section id="options">
+      <div class="sep"></div>
+      <h2>OPTIONS <span class="tag">lp-options</span></h2>
+      <div class="scroll">
+      <table>
+        <tr><th>option</th><th>default</th><th></th></tr>
+        <tr><td>host</td><td>"127.0.0.1"</td><td><code>"0.0.0.0"</code> for network access</td></tr>
+        <tr><td>open_browser</td><td>true</td><td></td></tr>
+        <tr><td>default_theme</td><td>"light"</td><td><code>"light"</code> | <code>"dark"</code></td></tr>
+        <tr><td>allow_raw_html</td><td>true</td><td><code>false</code> for untrusted markdown</td></tr>
+        <tr><td>yaml_mode</td><td>"panel"</td><td><code>"panel"</code> | <code>"hide"</code> | <code>"raw"</code></td></tr>
+        <tr><td>custom_css</td><td>""</td><td>path to a CSS file</td></tr>
+        <tr><td>extra_asset_roots</td><td>{}</td><td>extra dirs images may be served from</td></tr>
+        <tr><td>debounce_ms</td><td>20</td><td></td></tr>
+        <tr><td>bottom_padding</td><td>0.5</td><td>0.5 = middle of viewport, 1.0 = bottom edge</td></tr>
+        <tr><td>extra_languages</td><td>{}</td><td>extra highlight.js languages</td></tr>
+        <tr><td>notify_on_refresh</td><td>false</td><td></td></tr>
+      </table>
+      </div>
+    </section>
+
+    <section id="large">
+      <div class="sep"></div>
+      <h2>LARGE FILES <span class="tag">lp-large-files</span></h2>
+      <p>Files over 10,000 lines are split into chunks, and only the chunks you edit get re-rendered.</p>
+    </section>
+
+    <figure>
+      <img loading="lazy" src="https://github.com/user-attachments/assets/a14512f1-44c2-4b3e-b540-519c5073ef76" alt="Preview with outline sidebar">
+    </figure>
+
+    <section id="offline">
+      <div class="sep"></div>
+      <h2>OFFLINE <span class="tag">lp-offline</span></h2>
+      <p>The first run needs internet to fetch the frontend libraries. They're cached in <code>~/.cache/nvim</code> after that.</p>
+    </section>
+
+    <section id="alternatives">
+      <div class="sep"></div>
+      <h2>ALTERNATIVES <span class="tag">lp-alternatives</span></h2>
+      <ul class="alts">
+        <li><a href="https://github.com/iamcco/markdown-preview.nvim">iamcco/markdown-preview.nvim</a></li>
+        <li><a href="https://github.com/brianhuster/live-preview.nvim">brianhuster/live-preview.nvim</a></li>
+        <li><a href="https://github.com/selimacerbas/mdkite.nvim">selimacerbas/mdkite.nvim</a></li>
+        <li><a href="https://github.com/mhersson/mpls">mhersson/mpls</a></li>
+      </ul>
+    </section>
+
+    <div class="modeline">
+      <span>GPL-3.0 · <a href="https://github.com/ailrk/live-preview.nvim">github.com/ailrk/live-preview.nvim</a></span>
+      <span>vim:tw=78:ts=8:ft=help:norl:</span>
+    </div>
+  </article>
+</div>
+
+</body>
+</html>
